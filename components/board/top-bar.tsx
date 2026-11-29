@@ -12,6 +12,7 @@ import {
   Rows3,
   Search,
   Sparkles,
+  Table2,
   Trash2,
   X,
 } from "lucide-react";
@@ -258,6 +259,7 @@ export function TopBar() {
         {/* View toggle */}
         <Segmented
           options={[
+            { value: "table", label: <Table2 className="h-4 w-4" />, title: "Table view" },
             { value: "board", label: <LayoutGrid className="h-4 w-4" />, title: "Board view" },
             { value: "list", label: <Rows3 className="h-4 w-4" />, title: "List view" },
           ]}

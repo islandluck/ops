@@ -12,6 +12,7 @@ import {
 } from "react";
 import { STORAGE_KEY, type SortKey } from "./constants";
 import { createSeedState } from "./seed";
+import { isBulkApprovable } from "./filters";
 import { makeId } from "./format";
 import { hasSupabaseClientEnv } from "./config";
 import {
@@ -68,7 +69,10 @@ export interface BoardFilters {
   due: "all" | "overdue" | "soon" | "none";
   statuses: TaskStatus[] | null;
   sort: SortKey;
-  view: "board" | "list";
+  view: "board" | "list" | "table";
+  /** Row density for the table view: cozy (titles + descriptions) or compact
+   *  ("narrow" — headline titles only, tighter rows). */
+  density: "cozy" | "compact";
   savedView: string | null;
   /** When true, the board shows ONLY archived tasks (the archive view). */
   showArchived: boolean;
@@ -82,10 +86,15 @@ export const DEFAULT_FILTERS: BoardFilters = {
   due: "all",
   statuses: null,
   sort: "urgency",
-  view: "board",
+  view: "table",
+  density: "cozy",
   savedView: null,
   showArchived: false,
 };
+
+/** Per-browser persistence of the view + density choice (ephemeral filters
+ *  otherwise reset on reload). */
+const VIEW_PREFS_KEY = "operator.boardPrefs.v1";
 
 export interface Toast {
   id: string;
@@ -169,6 +178,11 @@ interface StoreContext {
   bulkArchiveTasks: (ids: string[]) => void;
   /** Bulk-delete an explicit set of tasks (clear a runaway backlog for good). */
   bulkDeleteTasks: (ids: string[]) => void;
+  /** Bulk-approve the eligible subset (ready, not high-risk, every system
+   *  connected). High-risk / needs-connection tasks are skipped and reported. */
+  bulkApproveTasks: (ids: string[]) => void;
+  /** Bulk-reject an explicit set of tasks (nothing executes). */
+  bulkRejectTasks: (ids: string[]) => void;
   snooze: (id: string) => void;
   /** Approve now, but auto-execute at `whenISO`. `label` is the time shown in
    *  the user's timezone (for toasts + the activity log). */
@@ -317,6 +331,37 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       /* ignore quota errors */
     }
   }, [state, hydrated, serverMode]);
+
+  /* restore + persist the view/density preference (per browser) ------ */
+  const firstPref = useRef(true);
+  useEffect(() => {
+    if (firstPref.current) {
+      firstPref.current = false;
+      try {
+        const raw = window.localStorage.getItem(VIEW_PREFS_KEY);
+        if (raw) {
+          const p = JSON.parse(raw) as Partial<Pick<BoardFilters, "view" | "density">>;
+          setFiltersState((prev) => ({
+            ...prev,
+            view:
+              p.view === "board" || p.view === "list" || p.view === "table" ? p.view : prev.view,
+            density: p.density === "compact" || p.density === "cozy" ? p.density : prev.density,
+          }));
+        }
+      } catch {
+        /* ignore */
+      }
+      return; // don't persist on the restore pass
+    }
+    try {
+      window.localStorage.setItem(
+        VIEW_PREFS_KEY,
+        JSON.stringify({ view: filters.view, density: filters.density }),
+      );
+    } catch {
+      /* ignore */
+    }
+  }, [filters.view, filters.density]);
 
   /* clear timers on unmount ----------------------------------------- */
   useEffect(() => {
@@ -981,6 +1026,165 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       pushToast({ tone: "info", title: `Deleted ${ids.length} task${ids.length === 1 ? "" : "s"}` });
     },
     [patchState, pushToast, serverMode],
+  );
+
+  // Bulk-approve: approve only the ELIGIBLE subset (ready + not high-risk + every
+  // integration connected). Anything risky or needing a connection is skipped so
+  // it still gets a deliberate one-by-one decision. In server mode each eligible
+  // task executes for real, in SEQUENCE (don't hammer external APIs), under one
+  // consolidated progress + summary toast.
+  const bulkApproveTasks = useCallback(
+    (ids: string[]) => {
+      const snap = latest.current;
+      if (!snap || !ids.length) return;
+      const set = new Set(ids);
+      const selected = snap.tasks.filter((t) => set.has(t.id));
+      const eligible = selected.filter((t) => isBulkApprovable(t, snap.integrations));
+      const skipped = selected.length - eligible.length;
+      if (!eligible.length) {
+        pushToast({
+          tone: "info",
+          title: "Nothing eligible to approve",
+          description:
+            skipped > 0
+              ? "Selected tasks are high-risk or need a connected integration — approve those individually."
+              : undefined,
+        });
+        return;
+      }
+      const skipSuffix = skipped > 0 ? ` · ${skipped} skipped` : "";
+
+      if (!serverMode) {
+        const okSet = new Set(eligible.map((t) => t.id));
+        patchState((prev) => {
+          const now = new Date().toISOString();
+          const decisions: ApprovalDecision[] = eligible.map((t) => ({
+            id: makeId("dec"),
+            task_id: t.id,
+            decided_by: prev.session.user_name,
+            decision_type: "approve",
+            created_at: now,
+          }));
+          return {
+            ...prev,
+            tasks: prev.tasks.map((t) =>
+              okSet.has(t.id)
+                ? { ...t, approval_status: "approved", status: "approved", updated_at: now }
+                : t,
+            ),
+            decisions: [...decisions, ...prev.decisions],
+            activity: logEvent(
+              prev,
+              null,
+              "approved",
+              "human",
+              prev.session.user_name,
+              `${prev.session.user_name} approved ${eligible.length} task${eligible.length === 1 ? "" : "s"} in bulk.`,
+            ),
+          };
+        });
+        eligible.forEach((t) => schedule(() => runExecution(t.id), 250));
+        pushToast({
+          tone: "success",
+          title: `Approved ${eligible.length} task${eligible.length === 1 ? "" : "s"}${skipSuffix}`,
+        });
+        return;
+      }
+
+      if (saveTimer.current) clearTimeout(saveTimer.current);
+      const total = eligible.length;
+      const workingId = pushToast({
+        tone: "working",
+        title: `Approving ${total} task${total === 1 ? "" : "s"}…`,
+      });
+      void (async () => {
+        let ok = 0;
+        let failed = 0;
+        for (const t of eligible) {
+          setBusyTaskId(t.id);
+          try {
+            if (
+              t.execution_status === "queued" &&
+              t.scheduled_at &&
+              new Date(t.scheduled_at).getTime() > Date.now()
+            ) {
+              const r = await approveScheduledPostAction(t.id);
+              if (r.ok) ok += 1;
+              else failed += 1;
+            } else {
+              const r = await fetch("/api/tasks/execute", {
+                method: "POST",
+                headers: { "content-type": "application/json" },
+                body: JSON.stringify({ taskId: t.id }),
+              });
+              const j = (await r.json().catch(() => null)) as { ok?: boolean } | null;
+              if (j?.ok) ok += 1;
+              else failed += 1;
+            }
+          } catch {
+            failed += 1;
+          }
+        }
+        setBusyTaskId(null);
+        await loadServer();
+        dismissToast(workingId);
+        pushToast({
+          tone: failed ? (ok ? "info" : "error") : "success",
+          title: ok
+            ? `Approved ${ok} task${ok === 1 ? "" : "s"}`
+            : "Couldn't approve the selected tasks",
+          description:
+            [failed ? `${failed} failed` : null, skipped ? `${skipped} skipped` : null]
+              .filter(Boolean)
+              .join(" · ") || undefined,
+        });
+      })();
+    },
+    [serverMode, patchState, logEvent, schedule, runExecution, pushToast, dismissToast, loadServer],
+  );
+
+  // Bulk-reject an explicit set — optimistic, with a targeted per-row persist
+  // (the debounced bundle save can drop agent-created cards). Nothing executes.
+  const bulkRejectTasks = useCallback(
+    (ids: string[]) => {
+      if (!ids.length) return;
+      const set = new Set(ids);
+      patchState((prev) => {
+        const now = new Date().toISOString();
+        const decisions: ApprovalDecision[] = ids.map((id) => ({
+          id: makeId("dec"),
+          task_id: id,
+          decided_by: prev.session.user_name,
+          decision_type: "reject",
+          created_at: now,
+        }));
+        return {
+          ...prev,
+          tasks: prev.tasks.map((t) =>
+            set.has(t.id)
+              ? { ...t, approval_status: "rejected", status: "done", execution_status: "none", updated_at: now }
+              : t,
+          ),
+          decisions: [...decisions, ...prev.decisions],
+          activity: logEvent(
+            prev,
+            null,
+            "rejected",
+            "human",
+            prev.session.user_name,
+            `${prev.session.user_name} rejected ${ids.length} task${ids.length === 1 ? "" : "s"} in bulk.`,
+          ),
+        };
+      });
+      setSelectedTaskId((cur) => (cur && set.has(cur) ? null : cur));
+      if (serverMode) ids.forEach((id) => void rejectTaskAction(id));
+      pushToast({
+        tone: "info",
+        title: `Rejected ${ids.length} task${ids.length === 1 ? "" : "s"}`,
+        description: "Nothing was executed.",
+      });
+    },
+    [patchState, logEvent, pushToast, serverMode],
   );
 
   const snooze = useCallback(
@@ -1715,6 +1919,8 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       archiveDone,
       bulkArchiveTasks,
       bulkDeleteTasks,
+      bulkApproveTasks,
+      bulkRejectTasks,
       snooze,
       scheduleTask,
       unscheduleTask,
@@ -1743,7 +1949,8 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     [
       hydrated, state, loadError, loadServer, busyTaskId, selectedTaskId, filters, toasts, setFilters, resetFilters,
       applySavedView, dismissToast, approve, requestChanges, draftTask, workTask, reject,
-      deleteTask, archiveTask, unarchiveTask, archiveDone, bulkArchiveTasks, bulkDeleteTasks, snooze,
+      deleteTask, archiveTask, unarchiveTask, archiveDone, bulkArchiveTasks, bulkDeleteTasks,
+      bulkApproveTasks, bulkRejectTasks, snooze,
       scheduleTask, unscheduleTask, reassign,
       moveTask, createTask, retry, connectIntegration, disconnectIntegration,
       setIntegrationMode, setAgentMode, createAgent, updateAgent, deleteAgent, runAgent, runTriage, runNotionTriage, sendToNotion, updateBrief, login, logout, enterDemo,
