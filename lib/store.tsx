@@ -19,6 +19,7 @@ import {
   bulkArchiveTasksAction,
   bulkDeleteTasksAction,
   connectStripeAction,
+  createDelegatedTaskAction,
   createTaskAction,
   deleteTaskAction,
   disconnectIntegrationAction,
@@ -190,6 +191,13 @@ interface StoreContext {
   /** Cancel a scheduled task and return it to the board for review. */
   unscheduleTask: (id: string) => void;
   reassign: (id: string, agentId: string) => void;
+  /** Hand a surfaced task to a human teammate — creates a portal handoff
+   *  (team assignment) and archives the task from the Approval Center. */
+  assignTaskToMember: (
+    id: string,
+    memberId: string,
+    opts?: { note?: string; deadline?: string | null; memberName?: string },
+  ) => void;
   moveTask: (id: string, status: TaskStatus) => void;
   createTask: (input: CreateTaskInput) => Promise<void>;
   retry: (id: string) => void;
@@ -1334,6 +1342,75 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     [patchState, updateTask, logEvent],
   );
 
+  // Hand a surfaced task to a human teammate. Reuses the Team handoff path
+  // (createDelegatedTask → team_assignments, owner may delegate to anyone), carries
+  // the task's context + any prepared draft into the handoff note, then archives the
+  // source task so it leaves the owner's Approval Center (it now lives in the
+  // teammate's portal under "My tasks"). Server-only (real team plane).
+  const assignTaskToMember = useCallback(
+    (id: string, memberId: string, opts?: { note?: string; deadline?: string | null; memberName?: string }) => {
+      const snap = latest.current;
+      const task = snap?.tasks.find((t) => t.id === id);
+      if (!snap || !task || !memberId) return;
+      const who = opts?.memberName ?? "your teammate";
+      if (!serverMode) {
+        pushToast({
+          tone: "info",
+          title: "Assigning to a teammate needs the live backend",
+          description: "Connect your workspace to hand tasks to your team.",
+        });
+        return;
+      }
+      const draft = task.assets
+        .map((a) => a.content)
+        .filter((c) => c && c.trim())
+        .join("\n\n")
+        .slice(0, 2500);
+      const handoff = [
+        opts?.note?.trim(),
+        task.description,
+        task.rationale ? `Why this came up: ${task.rationale}` : "",
+        draft ? `--- Draft prepared by Operator ---\n${draft}` : "",
+      ]
+        .filter(Boolean)
+        .join("\n\n")
+        .slice(0, 4000);
+
+      if (saveTimer.current) clearTimeout(saveTimer.current);
+      setBusyTaskId(id);
+      pushToast({ tone: "working", title: `Assigning to ${who}…` });
+      void createDelegatedTaskAction({
+        member_id: memberId,
+        title: task.title,
+        handoff_note: handoff,
+        deadline: opts?.deadline ?? task.due_at ?? null,
+        ref_type: "task",
+        ref_id: id,
+      })
+        .then(async (res) => {
+          if (res.ok) {
+            await setTaskArchivedAction(id, true);
+            await loadServer();
+            setBusyTaskId(null);
+            setSelectedTaskId((cur) => (cur === id ? null : cur));
+            pushToast({
+              tone: "success",
+              title: `Assigned to ${who}`,
+              description: "It's in their portal under “My tasks”. Track it in Team → Handoffs.",
+            });
+          } else {
+            setBusyTaskId(null);
+            pushToast({ tone: "error", title: "Couldn't assign", description: res.error });
+          }
+        })
+        .catch(() => {
+          setBusyTaskId(null);
+          pushToast({ tone: "error", title: "Couldn't assign" });
+        });
+    },
+    [serverMode, pushToast, loadServer],
+  );
+
   const moveTask = useCallback(
     (id: string, status: TaskStatus) => {
       patchState((prev) => {
@@ -1925,6 +2002,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       scheduleTask,
       unscheduleTask,
       reassign,
+      assignTaskToMember,
       moveTask,
       createTask,
       retry,
@@ -1951,7 +2029,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       applySavedView, dismissToast, approve, requestChanges, draftTask, workTask, reject,
       deleteTask, archiveTask, unarchiveTask, archiveDone, bulkArchiveTasks, bulkDeleteTasks,
       bulkApproveTasks, bulkRejectTasks, snooze,
-      scheduleTask, unscheduleTask, reassign,
+      scheduleTask, unscheduleTask, reassign, assignTaskToMember,
       moveTask, createTask, retry, connectIntegration, disconnectIntegration,
       setIntegrationMode, setAgentMode, createAgent, updateAgent, deleteAgent, runAgent, runTriage, runNotionTriage, sendToNotion, updateBrief, login, logout, enterDemo,
       completeOnboarding, resetDemo,

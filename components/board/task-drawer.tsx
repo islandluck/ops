@@ -29,6 +29,7 @@ import {
   Trash2,
   Undo2,
   Upload,
+  UserPlus,
   X,
   Zap,
 } from "lucide-react";
@@ -38,6 +39,7 @@ import { Textarea } from "@/components/ui/input";
 import { Popover } from "@/components/ui/popover";
 import { CategoryIconChip, RiskBadge, StatusPill } from "@/components/badges";
 import { Kbd } from "@/components/ui/misc";
+import { AssignTeammateDialog } from "@/components/board/assign-teammate-dialog";
 import { useStore } from "@/lib/store";
 import { cn } from "@/lib/cn";
 import {
@@ -129,6 +131,7 @@ export function TaskDrawer() {
   const [note, setNote] = useState("");
   const [customWhen, setCustomWhen] = useState("");
   const [drafting, setDrafting] = useState(false);
+  const [assignOpen, setAssignOpen] = useState(false);
 
   const task = state?.tasks.find((t) => t.id === selectedTaskId) ?? null;
   const open = Boolean(task);
@@ -217,6 +220,7 @@ export function TaskDrawer() {
   }
 
   return (
+    <>
     <Drawer open={open} onClose={close} labelledBy="drawer-title">
       {/* Header ------------------------------------------------------- */}
       <div className="shrink-0 border-b border-border px-5 py-4">
@@ -246,6 +250,14 @@ export function TaskDrawer() {
           >
             {(closeMenu) => (
               <div className="min-w-[190px] space-y-0.5">
+                {!task.archived && task.status !== "done" && !executing && !busy && (
+                  <MenuItem
+                    icon={UserPlus}
+                    onClick={() => { setAssignOpen(true); closeMenu(); }}
+                    title="Assign to teammate…"
+                    subtitle="Hand it to a team member to do"
+                  />
+                )}
                 {task.archived ? (
                   <MenuItem
                     icon={ArchiveRestore}
@@ -698,6 +710,13 @@ export function TaskDrawer() {
         )}
       </div>
     </Drawer>
+      <AssignTeammateDialog
+        open={assignOpen}
+        onClose={() => setAssignOpen(false)}
+        task={task}
+        onAssigned={() => selectTask(null)}
+      />
+    </>
   );
 }
 

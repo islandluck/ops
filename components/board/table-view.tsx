@@ -11,12 +11,14 @@ import {
   Rows3,
   RotateCcw,
   Trash2,
+  UserPlus,
   X,
 } from "lucide-react";
 import { CategoryTag, StatusPill } from "@/components/badges";
 import { EmptyState } from "@/components/app/empty-state";
 import { Segmented } from "@/components/ui/segmented";
 import { DedupeDialog } from "@/components/board/dedupe-dialog";
+import { AssignTeammateDialog } from "@/components/board/assign-teammate-dialog";
 import { useStore } from "@/lib/store";
 import {
   findDuplicateGroups,
@@ -69,6 +71,7 @@ export function TableView() {
   const [selected, setSelected] = useState<Set<string>>(() => new Set());
   const [expanded, setExpanded] = useState<Set<string>>(() => new Set());
   const [dedupeOpen, setDedupeOpen] = useState(false);
+  const [assignTask, setAssignTask] = useState<Task | null>(null);
 
   const visible = useMemo(
     () => (state ? visibleTasks(state.tasks, filters, now) : []),
@@ -416,6 +419,16 @@ export function TableView() {
                                         Reject
                                       </button>
                                     )}
+                                    {t.status !== "done" && (
+                                      <button
+                                        type="button"
+                                        onClick={() => setAssignTask(t)}
+                                        className="inline-flex items-center gap-1.5 rounded-md border border-border bg-card px-3 py-1.5 text-[12.5px] font-medium text-foreground transition-colors hover:bg-accent"
+                                      >
+                                        <UserPlus className="h-3.5 w-3.5" />
+                                        Assign to teammate
+                                      </button>
+                                    )}
                                     <button
                                       type="button"
                                       onClick={() => selectTask(t.id)}
@@ -525,6 +538,10 @@ export function TableView() {
           setDedupeOpen(false);
         }}
       />
+
+      {assignTask && (
+        <AssignTeammateDialog open onClose={() => setAssignTask(null)} task={assignTask} />
+      )}
     </div>
   );
 }
