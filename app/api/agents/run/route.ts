@@ -9,6 +9,7 @@ import { runDueEmailTriage } from "@/lib/agents/triage";
 import { runDueBoardScans } from "@/lib/agents/boardroom";
 import { sendDueDigests } from "@/lib/agents/today";
 import { advanceDueNetworkingGoals } from "@/lib/networking";
+import { sweepAssignmentReminders } from "@/lib/agents/team";
 
 /**
  * Cron entry point — runs background-enabled agents across workspaces.
@@ -50,6 +51,8 @@ async function handle(request: NextRequest) {
     const reviews = await generateDueReviews().catch(() => ({ queued: 0 }));
     // Background networking: work active standing goals whose cadence is due (approve-first).
     const networking = await advanceDueNetworkingGoals().catch(() => ({ ran: 0, created: 0 }));
+    // Team Operating Board: ping assignees whose task follow-up reminders are due.
+    const reminders = await sweepAssignmentReminders().catch(() => ({ reminded: 0 }));
     return NextResponse.json({
       ok: true,
       ...result,
@@ -64,6 +67,7 @@ async function handle(request: NextRequest) {
       reviewsQueued: reviews.queued,
       networkingGoalsRan: networking.ran,
       networkingTargetsCreated: networking.created,
+      remindersSent: reminders.reminded,
     });
   } catch (e) {
     return NextResponse.json(

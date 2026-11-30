@@ -659,6 +659,20 @@
       "when": 1795510455633,
       "tag": "0093_handy_retro_girl",
       "breakpoints": true
+    },
+    {
+      "idx": 94,
+      "version": "7",
+      "when": 1796011197305,
+      "tag": "0094_simple_shadow_king",
+      "breakpoints": true
+    },
+    {
+      "idx": 95,
+      "version": "7",
+      "when": 1796012964870,
+      "tag": "0095_right_veda",
+      "breakpoints": true
     }
   ]
 }

@@ -1,7 +1,7 @@
 import "server-only";
 
 import { randomUUID } from "node:crypto";
-import { and, asc, count, desc, eq, gt, inArray, isNotNull, isNull, ne } from "drizzle-orm";
+import { and, asc, count, desc, eq, gt, inArray, isNotNull, isNull, lte, ne } from "drizzle-orm";
 import { db } from "@/lib/db";
 import {
   chatChannels,
@@ -12,6 +12,7 @@ import {
   profiles,
   projects,
   teamAssignments,
+  teamAssignmentEvents,
   teamDocuments,
   teamEvents,
   teamGoals,
@@ -42,6 +43,7 @@ import { getNotionPageContent, searchNotionPages } from "@/lib/integrations/noti
 import { extractMeeting, type MeetingExtraction } from "@/lib/ai/meeting-extract";
 import { runWithUsage } from "@/lib/ai/usage";
 import type {
+  AssignmentEvent,
   AssignmentStatus,
   CalendarItem,
   ChatChannel,
@@ -49,6 +51,7 @@ import type {
   GoogleCalItem,
   HumanProject,
   HumanProjectStatus,
+  ProjectStage,
   MeetingTask,
   MeetingTaskRollup,
   TeamAssignment,
@@ -72,6 +75,85 @@ import type {
  * Team Room engine (Slice 1 — owner side). Roster + profiles + handoffs, plus a
  * team-context summary the Executive/Boardroom read. No member logins yet (Slice 2).
  */
+
+/** The default Operating Board workflow columns when a project hasn't set its own. */
+export const DEFAULT_PROJECT_STAGES: ProjectStage[] = [
+  { key: "todo", label: "To do" },
+  { key: "doing", label: "In progress" },
+  { key: "review", label: "Review" },
+  { key: "done", label: "Done" },
+];
+
+/** Resolve a project's workflow columns — its own if set, else the defaults. */
+function resolveStages(raw: unknown): ProjectStage[] {
+  if (Array.isArray(raw) && raw.length) {
+    const clean = raw
+      .filter((s): s is ProjectStage => !!s && typeof s.key === "string" && typeof s.label === "string")
+      .map((s) => ({ key: s.key.slice(0, 40), label: s.label.slice(0, 40) }));
+    if (clean.length) return clean;
+  }
+  return DEFAULT_PROJECT_STAGES;
+}
+
+/**
+ * Append a history entry for a team task — best-effort, never blocks the write it
+ * records. Powers the task-drawer timeline + the daily snapshot, so progress is
+ * preserved even when someone overwrites a field.
+ */
+async function logAssignmentEvent(
+  workspaceId: string,
+  assignmentId: string,
+  entry: {
+    kind: AssignmentEvent["kind"];
+    from_label?: string;
+    to_label?: string;
+    detail?: string;
+    actor_name?: string;
+  },
+): Promise<void> {
+  try {
+    await db.insert(teamAssignmentEvents).values({
+      id: randomUUID(),
+      workspace_id: workspaceId,
+      assignment_id: assignmentId,
+      kind: entry.kind,
+      from_label: (entry.from_label ?? "").slice(0, 80),
+      to_label: (entry.to_label ?? "").slice(0, 80),
+      detail: (entry.detail ?? "").slice(0, 400),
+      actor_name: (entry.actor_name ?? "").slice(0, 120),
+      created_at: new Date(),
+    });
+  } catch {
+    /* best-effort — the task change itself is already saved */
+  }
+}
+
+/** A team task's history timeline, newest first. */
+export async function listAssignmentEvents(
+  workspaceId: string,
+  assignmentId: string,
+): Promise<AssignmentEvent[]> {
+  const rows = await db
+    .select()
+    .from(teamAssignmentEvents)
+    .where(
+      and(
+        eq(teamAssignmentEvents.workspace_id, workspaceId),
+        eq(teamAssignmentEvents.assignment_id, assignmentId),
+      ),
+    )
+    .orderBy(desc(teamAssignmentEvents.created_at))
+    .limit(100);
+  return rows.map((r) => ({
+    id: r.id,
+    kind: r.kind as AssignmentEvent["kind"],
+    from_label: r.from_label,
+    to_label: r.to_label,
+    detail: r.detail,
+    actor_name: r.actor_name,
+    created_at: new Date(r.created_at).toISOString(),
+  }));
+}
 
 function toMember(r: typeof teamMembers.$inferSelect, managerName: string | null = null): TeamMember {
   return {
@@ -460,10 +542,38 @@ function toHumanProject(
     manager_name: names.manager,
     source: (r.source as HumanProject["source"]) ?? "manual",
     source_project_id: r.source_project_id ?? null,
+    stages: resolveStages(r.stages),
     open_tasks: counts.open,
     total_tasks: counts.total,
     created_at: new Date(r.created_at).toISOString(),
   };
+}
+
+/**
+ * Set a project's custom Operating Board workflow columns. Passing an empty list
+ * resets it to the defaults. De-dupes keys and keeps a sane cap.
+ */
+export async function setProjectStages(
+  workspaceId: string,
+  projectId: string,
+  stages: ProjectStage[],
+): Promise<{ ok: true; stages: ProjectStage[] } | { ok: false; error: string }> {
+  const seen = new Set<string>();
+  const clean: ProjectStage[] = [];
+  for (const s of stages) {
+    const label = (s.label ?? "").trim();
+    if (!label) continue;
+    const key = (s.key || label).toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 40) || randomUUID().slice(0, 8);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    clean.push({ key, label: label.slice(0, 40) });
+    if (clean.length >= 8) break;
+  }
+  await db
+    .update(humanProjects)
+    .set({ stages: clean, updated_at: new Date() })
+    .where(and(eq(humanProjects.workspace_id, workspaceId), eq(humanProjects.id, projectId)));
+  return { ok: true, stages: clean.length ? clean : DEFAULT_PROJECT_STAGES };
 }
 
 export async function listHumanProjects(workspaceId: string): Promise<HumanProject[]> {
@@ -884,6 +994,7 @@ function toDocument(r: typeof teamDocuments.$inferSelect): TeamDocument {
     kind: r.kind as TeamDocumentKind,
     url: r.url,
     content: r.content,
+    project_id: r.project_id ?? null,
     created_by_name: r.created_by_name,
     created_at: new Date(r.created_at).toISOString(),
   };
@@ -903,6 +1014,8 @@ export interface TeamDocumentInput {
   kind: TeamDocumentKind;
   url?: string;
   content?: string;
+  /** Optional project to file the doc under (the project's "folder"). */
+  project_id?: string | null;
 }
 
 /** Any team member can add a shared document. `fallbackName` names the owner (no member row). */
@@ -932,6 +1045,7 @@ export async function createTeamDocument(
       kind,
       url: kind === "link" ? (input.url ?? "").trim().slice(0, 2000) : "",
       content: kind === "note" ? (input.content ?? "").slice(0, 20000) : "",
+      project_id: input.project_id || null,
       created_by_member_id: me?.id ?? null,
       created_by_name: (me?.name || fallbackName || "Someone").slice(0, 120),
       created_at: now,
@@ -1203,6 +1317,9 @@ function toAssignment(
     deadline: r.deadline ? new Date(r.deadline).toISOString() : null,
     project_id: r.project_id ?? null,
     project_title: projectTitle,
+    stage: r.stage ?? "",
+    notes: r.notes ?? "",
+    remind_at: r.remind_at ? new Date(r.remind_at).toISOString() : null,
     created_by_member_id: r.created_by_member_id ?? null,
     created_at: new Date(r.created_at).toISOString(),
   };
@@ -1311,6 +1428,12 @@ export interface AssignmentInput {
   /** Phase 2: attach to a human project + record the delegator. */
   project_id?: string | null;
   created_by_member_id?: string | null;
+  /** Operating Board: starting workflow column + a follow-up reminder time. */
+  stage?: string;
+  notes?: string;
+  remind_at?: string | null;
+  /** Names the person creating it, for the history timeline. */
+  actor_name?: string;
 }
 
 export async function createAssignment(
@@ -1343,19 +1466,53 @@ export async function createAssignment(
       status: "assigned",
       deadline: input.deadline ? new Date(input.deadline) : null,
       project_id: input.project_id ?? null,
+      stage: (input.stage ?? "").slice(0, 40),
+      notes: (input.notes ?? "").slice(0, 8000),
+      remind_at: input.remind_at ? new Date(input.remind_at) : null,
       created_by_member_id: input.created_by_member_id ?? null,
       created_at: now,
       updated_at: now,
     })
     .returning();
+  await logAssignmentEvent(workspaceId, row.id, {
+    kind: "created",
+    to_label: member.name,
+    detail: input.remind_at ? `Follow-up set for ${new Date(input.remind_at).toLocaleString()}` : "",
+    actor_name: input.actor_name ?? "",
+  });
   return { ok: true, assignment: toAssignment(row, member.name) };
 }
+
+const ASSIGNMENT_STATUS_LABEL: Record<string, string> = {
+  assigned: "Assigned",
+  in_progress: "In progress",
+  blocked: "Blocked",
+  done: "Done",
+};
 
 export async function updateAssignment(
   workspaceId: string,
   id: string,
-  patch: { status?: AssignmentStatus; title?: string; handoff_note?: string; deadline?: string | null },
+  patch: {
+    status?: AssignmentStatus;
+    title?: string;
+    handoff_note?: string;
+    deadline?: string | null;
+    stage?: string;
+    notes?: string;
+    remind_at?: string | null;
+  },
+  actorName = "",
 ): Promise<{ ok: true } | { ok: false; error: string }> {
+  // Read the current row so we can record what actually changed (history that
+  // survives overwrites) and resolve stage-key → label for the timeline.
+  const [before] = await db
+    .select()
+    .from(teamAssignments)
+    .where(and(eq(teamAssignments.workspace_id, workspaceId), eq(teamAssignments.id, id)))
+    .limit(1);
+  if (!before) return { ok: false, error: "That task no longer exists." };
+
   const set: Record<string, unknown> = { updated_at: new Date() };
   if (typeof patch.status === "string") set.status = patch.status;
   if (typeof patch.title === "string") {
@@ -1364,18 +1521,144 @@ export async function updateAssignment(
   }
   if (typeof patch.handoff_note === "string") set.handoff_note = patch.handoff_note.slice(0, 4000);
   if (patch.deadline !== undefined) set.deadline = patch.deadline ? new Date(patch.deadline) : null;
+  if (typeof patch.stage === "string") set.stage = patch.stage.slice(0, 40);
+  if (typeof patch.notes === "string") set.notes = patch.notes.slice(0, 8000);
+  if (patch.remind_at !== undefined) {
+    set.remind_at = patch.remind_at ? new Date(patch.remind_at) : null;
+    // A new/changed follow-up time re-arms the one-shot reminder.
+    set.last_reminded_at = null;
+  }
   await db
     .update(teamAssignments)
     .set(set)
     .where(and(eq(teamAssignments.workspace_id, workspaceId), eq(teamAssignments.id, id)));
+
+  // Record the meaningful transitions (best-effort).
+  if (typeof patch.status === "string" && patch.status !== before.status) {
+    await logAssignmentEvent(workspaceId, id, {
+      kind: "status",
+      from_label: ASSIGNMENT_STATUS_LABEL[before.status] ?? before.status,
+      to_label: ASSIGNMENT_STATUS_LABEL[patch.status] ?? patch.status,
+      actor_name: actorName,
+    });
+  }
+  if (typeof patch.stage === "string" && patch.stage !== (before.stage ?? "")) {
+    const stages = await projectStagesFor(workspaceId, before.project_id);
+    const labelOf = (k: string) => stages.find((s) => s.key === k)?.label ?? k;
+    await logAssignmentEvent(workspaceId, id, {
+      kind: "stage",
+      from_label: before.stage ? labelOf(before.stage) : "",
+      to_label: patch.stage ? labelOf(patch.stage) : "",
+      actor_name: actorName,
+    });
+  }
+  if (typeof patch.notes === "string" && patch.notes.trim() !== (before.notes ?? "").trim()) {
+    await logAssignmentEvent(workspaceId, id, { kind: "note", detail: "Updated the working notes", actor_name: actorName });
+  }
+  if (patch.remind_at !== undefined) {
+    const prev = before.remind_at ? new Date(before.remind_at).getTime() : null;
+    const next = patch.remind_at ? new Date(patch.remind_at).getTime() : null;
+    if (prev !== next) {
+      await logAssignmentEvent(workspaceId, id, {
+        kind: "reminder",
+        detail: next ? `Follow-up set for ${new Date(next).toLocaleString()}` : "Follow-up cleared",
+        actor_name: actorName,
+      });
+    }
+  }
   return { ok: true };
+}
+
+/** A project's resolved workflow columns (defaults when no project / unset). */
+async function projectStagesFor(workspaceId: string, projectId: string | null): Promise<ProjectStage[]> {
+  if (!projectId) return DEFAULT_PROJECT_STAGES;
+  const [p] = await db
+    .select({ stages: humanProjects.stages })
+    .from(humanProjects)
+    .where(and(eq(humanProjects.workspace_id, workspaceId), eq(humanProjects.id, projectId)))
+    .limit(1);
+  return resolveStages(p?.stages);
 }
 
 export async function deleteAssignment(workspaceId: string, id: string): Promise<{ ok: true }> {
   await db
     .delete(teamAssignments)
     .where(and(eq(teamAssignments.workspace_id, workspaceId), eq(teamAssignments.id, id)));
+  await db
+    .delete(teamAssignmentEvents)
+    .where(and(eq(teamAssignmentEvents.workspace_id, workspaceId), eq(teamAssignmentEvents.assignment_id, id)));
   return { ok: true };
+}
+
+/**
+ * Cron sweep (all workspaces): ping the assignee of any team task whose follow-up
+ * reminder time has arrived and hasn't been sent yet. Fires once per remind_at
+ * (last_reminded_at is cleared whenever the follow-up time changes). Best-effort
+ * in-app notification + Slack + email; always stamps so it never double-fires.
+ */
+export async function sweepAssignmentReminders(): Promise<{ reminded: number }> {
+  const now = new Date();
+  // tenant-scope-exempt: cross-workspace reminder sweep (cron); each write below is scoped to the task's own workspace_id + id.
+  const due = await db
+    .select({ a: teamAssignments, memberName: teamMembers.name, memberEmail: teamMembers.email })
+    .from(teamAssignments)
+    .leftJoin(teamMembers, eq(teamAssignments.member_id, teamMembers.id))
+    .where(
+      and(
+        isNotNull(teamAssignments.remind_at),
+        lte(teamAssignments.remind_at, now),
+        isNull(teamAssignments.last_reminded_at),
+        ne(teamAssignments.status, "done"),
+      ),
+    )
+    .limit(200);
+
+  let reminded = 0;
+  for (const row of due) {
+    const a = row.a;
+    const who = row.memberName ?? "the assignee";
+    try {
+      await db.insert(teamNotifications).values({
+        id: randomUUID(),
+        workspace_id: a.workspace_id,
+        member_id: a.member_id,
+        kind: "task_reminder",
+        title: `Follow-up due: ${a.title}`,
+        body: `Your follow-up on "${a.title}" is due now${
+          a.deadline ? ` (deadline ${new Date(a.deadline).toLocaleDateString()})` : ""
+        }.`,
+        ref_type: "task",
+        ref_id: a.id,
+        created_at: new Date(),
+      });
+      await notifySlack(
+        a.workspace_id,
+        `⏰ Reminder for ${who}: *${a.title}* — your follow-up is due.`,
+      ).catch(() => {});
+      if (row.memberEmail && row.memberEmail.includes("@")) {
+        const token = await getValidAccessToken(a.workspace_id, "Gmail").catch(() => null);
+        if (token) {
+          await sendGmail(token, {
+            to: row.memberEmail,
+            subject: `Reminder: ${a.title}`,
+            body: `Hi ${who},\n\nThis is your follow-up reminder for "${a.title}".${
+              a.deadline ? `\nDeadline: ${new Date(a.deadline).toLocaleDateString()}` : ""
+            }\n\n— Your team Operating Board`,
+          }).catch(() => null);
+        }
+      }
+      reminded++;
+    } catch {
+      /* notification failed — still stamp below so we don't retry forever */
+    }
+    // Always stamp (scoped to this task) + log, so a given remind_at fires once.
+    await db
+      .update(teamAssignments)
+      .set({ last_reminded_at: new Date() })
+      .where(and(eq(teamAssignments.workspace_id, a.workspace_id), eq(teamAssignments.id, a.id)));
+    await logAssignmentEvent(a.workspace_id, a.id, { kind: "reminder", detail: "Reminder sent to the assignee" });
+  }
+  return { reminded };
 }
 
 // ── Member portal (member-scoped reads/writes) ──────────────────────────────
@@ -2473,6 +2756,7 @@ function toMeeting(r: typeof teamMeetings.$inferSelect, nameById: Map<string, st
     title: r.title,
     meeting_date: new Date(r.meeting_date).toISOString(),
     notes: r.notes,
+    decisions: (r.decisions ?? []) as string[],
     attendee_ids: ids,
     attendee_names: ids.map((id) => nameById.get(id)).filter((n): n is string => !!n),
     created_at: new Date(r.created_at).toISOString(),
@@ -2551,6 +2835,7 @@ export interface TeamMeetingInput {
   title: string;
   meeting_date: string;
   notes?: string;
+  decisions?: string[];
   attendee_ids?: string[];
 }
 
@@ -2580,6 +2865,7 @@ export async function createTeamMeeting(
       title: title.slice(0, 200),
       meeting_date: Number.isNaN(when.getTime()) ? now : when,
       notes: (input.notes ?? "").slice(0, 20000),
+      decisions: (input.decisions ?? []).filter(Boolean).slice(0, 100),
       attendee_ids: (input.attendee_ids ?? []).filter(Boolean),
       created_by_member_id: me?.id ?? null,
       created_at: now,
@@ -2597,7 +2883,7 @@ export async function updateTeamMeeting(
   workspaceId: string,
   userId: string,
   id: string,
-  patch: { title?: string; notes?: string; meeting_date?: string; attendee_ids?: string[] },
+  patch: { title?: string; notes?: string; meeting_date?: string; attendee_ids?: string[]; decisions?: string[] },
 ): Promise<{ ok: true } | { ok: false; error: string }> {
   const role = await getWorkspaceRole(workspaceId, userId);
   if (role !== "owner" && role !== "manager") {
@@ -2609,6 +2895,7 @@ export async function updateTeamMeeting(
     set.title = patch.title.trim().slice(0, 200);
   }
   if (typeof patch.notes === "string") set.notes = patch.notes.slice(0, 20000);
+  if (Array.isArray(patch.decisions)) set.decisions = patch.decisions.filter(Boolean).slice(0, 100);
   if (patch.meeting_date) {
     const d = new Date(patch.meeting_date);
     if (!Number.isNaN(d.getTime())) set.meeting_date = d;

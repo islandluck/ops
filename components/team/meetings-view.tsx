@@ -1,22 +1,25 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { useRouter } from "next/navigation";
 import {
+  Bell,
   CalendarDays,
   Check,
+  ChevronLeft,
   Copy,
   ExternalLink,
   FileText,
+  Gavel,
   ListChecks,
   Loader2,
   Mail,
   NotebookPen,
+  Play,
   Plus,
   Send,
   Sparkles,
   Trash2,
-  User as UserIcon,
 } from "lucide-react";
 import { Card } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
@@ -24,18 +27,66 @@ import { Dialog } from "@/components/ui/dialog";
 import { Input, Label, Textarea } from "@/components/ui/input";
 import { cn } from "@/lib/cn";
 import {
+  createAssignmentAction,
   createTeamMeetingAction,
   deleteTeamMeetingAction,
   importNotionMeetingAction,
+  listAssignmentsAction,
   listMeetingAssignmentsAction,
   listMeetingTasksAction,
   listNotionMeetingPagesAction,
   listTeamMeetingsAction,
   previewNotionMeetingAction,
   stageOutboundDraftAction,
+  updateAssignmentAction,
   updateTeamMeetingAction,
 } from "@/app/actions";
-import type { AssignmentStatus, MeetingTask, TeamMeeting, TeamMember } from "@/lib/types";
+import type { AssignmentStatus, MeetingTask, TeamAssignment, TeamMeeting, TeamMember } from "@/lib/types";
+
+const MEETING_ACCENT: Record<string, string> = {
+  indigo: "bg-indigo-500",
+  sky: "bg-sky-500",
+  emerald: "bg-emerald-500",
+  amber: "bg-amber-500",
+  rose: "bg-rose-500",
+  violet: "bg-violet-500",
+  slate: "bg-slate-500",
+};
+
+function mInitials(name: string): string {
+  return name
+    .split(/\s+/)
+    .filter(Boolean)
+    .slice(0, 2)
+    .map((s) => s[0]?.toUpperCase() ?? "")
+    .join("");
+}
+
+function MAvatar({ member }: { member: Pick<TeamMember, "name" | "emoji" | "accent"> | undefined }) {
+  if (!member) {
+    return <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-muted text-[10px] text-muted-foreground">?</span>;
+  }
+  return (
+    <span
+      className={cn(
+        "flex h-6 w-6 shrink-0 items-center justify-center rounded-full text-[10px] font-semibold text-white",
+        MEETING_ACCENT[member.accent] ?? MEETING_ACCENT.indigo,
+      )}
+      title={member.name}
+    >
+      {member.emoji || mInitials(member.name) || "?"}
+    </span>
+  );
+}
+
+function fmtFollowUp(iso: string | null): string {
+  if (!iso) return "no date";
+  try {
+    return new Date(iso).toLocaleString("en-US", { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
+  } catch {
+    return iso.slice(0, 16);
+  }
+}
 
 type NotionPage = Awaited<ReturnType<typeof listNotionMeetingPagesAction>>["pages"][number];
 type ActionRow = {
@@ -239,192 +290,386 @@ const STATUS_META: Record<AssignmentStatus, { label: string; cls: string }> = {
   done: { label: "Done", cls: "border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-400" },
 };
 
-/**
- * The tasks a meeting produced — teammate assignments + the owner's own board
- * items — each with its assignee and live status, loaded on demand. This is the
- * record of "who's doing what" from the meeting.
- */
-function MeetingTasksSection({ meetingId }: { meetingId: string }) {
-  const [rows, setRows] = useState<MeetingTask[] | null>(null);
-
-  useEffect(() => {
-    let on = true;
-    listMeetingTasksAction(meetingId).then((r) => {
-      if (on) setRows(r);
-    });
-    return () => {
-      on = false;
-    };
-  }, [meetingId]);
-
-  return (
-    <div>
-      <Label>Tasks from this meeting</Label>
-      {rows === null ? (
-        <div className="mt-1 flex items-center gap-2 text-xs text-muted-foreground">
-          <Loader2 className="h-3.5 w-3.5 animate-spin" /> Loading tasks…
-        </div>
-      ) : rows.length === 0 ? (
-        <p className="mt-1 text-xs text-muted-foreground">
-          No tasks were created from this meeting. Use “Import from Notion” to turn action items into assigned tasks.
-        </p>
-      ) : (
-        <div className="mt-1 flex flex-col gap-1.5">
-          {rows.map((t) => {
-            const meta = STATUS_META[t.status];
-            return (
-              <div
-                key={t.id}
-                className="flex items-center justify-between gap-2 rounded-lg border border-border bg-muted/20 px-2.5 py-1.5"
-              >
-                <div className="min-w-0">
-                  <div className="truncate text-[13px] font-medium">{t.title}</div>
-                  <div className="flex items-center gap-1 text-[11px] text-muted-foreground">
-                    <UserIcon className="h-3 w-3 shrink-0" />
-                    <span className="truncate">{t.assignee_name}</span>
-                    {t.deadline && <span className="shrink-0">· due {fmtDate(t.deadline)}</span>}
-                  </div>
-                </div>
-                <span className={cn("shrink-0 rounded-full border px-2 py-0.5 text-[11px] font-medium", meta.cls)}>
-                  {meta.label}
-                </span>
-              </div>
-            );
-          })}
-        </div>
-      )}
-    </div>
-  );
+/** Group the live board tasks into a meeting agenda — each task appears once,
+ *  in the first bucket it qualifies for (blocked → due soon → in progress). */
+function buildAgenda(assignments: TeamAssignment[]): { g: string; items: TeamAssignment[] }[] {
+  const now = Date.now();
+  const WEEK = 7 * 24 * 3600 * 1000;
+  const seen = new Set<string>();
+  const take = (pred: (a: TeamAssignment) => boolean): TeamAssignment[] => {
+    const out: TeamAssignment[] = [];
+    for (const a of assignments) {
+      if (!seen.has(a.id) && pred(a)) {
+        seen.add(a.id);
+        out.push(a);
+      }
+    }
+    return out;
+  };
+  const blocked = take((a) => a.status === "blocked");
+  const dueSoon = take((a) => a.status !== "done" && !!a.deadline && new Date(a.deadline).getTime() - now < WEEK);
+  const inProgress = take((a) => a.status === "in_progress");
+  return [
+    { g: "Blocked — needs a decision", items: blocked },
+    { g: "Due this week", items: dueSoon },
+    { g: "In progress", items: inProgress },
+  ].filter((grp) => grp.items.length);
 }
 
-function MeetingDialog({
-  open,
+/**
+ * The live meeting / daily-review workspace: walk the board agenda on the left,
+ * discuss + capture notes + assign action items (with reminders) + record
+ * decisions on the right. Everything persists in place — action items become team
+ * tasks, notes save to the task, decisions save to the meeting record.
+ */
+function MeetingWorkspace({
   meeting,
   members,
   canManage,
-  onClose,
-  onSaved,
+  onExit,
+  onMeetingChanged,
 }: {
-  open: boolean;
-  meeting: TeamMeeting | null;
+  meeting: TeamMeeting;
   members: TeamMember[];
   canManage: boolean;
-  onClose: () => void;
-  onSaved: () => void;
+  onExit: () => void;
+  onMeetingChanged: () => void;
 }) {
-  const [title, setTitle] = useState("");
-  const [date, setDate] = useState("");
-  const [notes, setNotes] = useState("");
-  const [attendeeIds, setAttendeeIds] = useState<string[]>([]);
-  const [saving, setSaving] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const memberById = useMemo(() => new Map(members.map((m) => [m.id, m])), [members]);
+  const [assignments, setAssignments] = useState<TeamAssignment[] | null>(null);
+  const [selId, setSelId] = useState<string | null>(null);
+  const [actions, setActions] = useState<MeetingTask[] | null>(null);
+  const [decisions, setDecisions] = useState<string[]>(meeting.decisions);
+  const [capture, setCapture] = useState("");
+  const [captureDirty, setCaptureDirty] = useState(false);
+  const [aTitle, setATitle] = useState("");
+  const [aWho, setAWho] = useState("");
+  const [aWhen, setAWhen] = useState("");
+  const [aSaving, setASaving] = useState(false);
+  const [dInput, setDInput] = useState("");
 
+  function loadAssignments() {
+    listAssignmentsAction().then(setAssignments);
+  }
+  function loadActions() {
+    listMeetingTasksAction(meeting.id).then(setActions);
+  }
   useEffect(() => {
-    if (!open) return;
-    setError(null);
-    setTitle(meeting?.title ?? "");
-    setDate(meeting?.meeting_date ? meeting.meeting_date.slice(0, 10) : new Date().toISOString().slice(0, 10));
-    setNotes(meeting?.notes ?? "");
-    setAttendeeIds(meeting?.attendee_ids ?? []);
-  }, [open, meeting]);
+    loadAssignments();
+    loadActions();
+  }, [meeting.id]);
+  useEffect(() => {
+    if (!aWho && members.length) setAWho(members[0].id);
+  }, [members, aWho]);
 
-  async function save() {
-    if (!title.trim()) {
-      setError("Give the meeting a title.");
-      return;
+  const agenda = useMemo(() => (assignments ? buildAgenda(assignments) : []), [assignments]);
+  const sel = assignments?.find((a) => a.id === selId) ?? null;
+
+  // Load the selected task's working notes into the capture box.
+  useEffect(() => {
+    const t = assignments?.find((a) => a.id === selId);
+    if (t) {
+      setCapture(t.notes || "");
+      setCaptureDirty(false);
     }
-    setSaving(true);
-    setError(null);
-    const payload = { title, notes, meeting_date: new Date(date).toISOString(), attendee_ids: attendeeIds };
-    const r = meeting ? await updateTeamMeetingAction(meeting.id, payload) : await createTeamMeetingAction(payload);
-    setSaving(false);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selId]);
+
+  async function toggleDone(a: TeamAssignment) {
+    const next: AssignmentStatus = a.status === "done" ? "assigned" : "done";
+    setAssignments((prev) => prev?.map((x) => (x.id === a.id ? { ...x, status: next } : x)) ?? prev);
+    await updateAssignmentAction(a.id, { status: next });
+  }
+
+  async function saveCapture() {
+    if (!sel) return;
+    await updateAssignmentAction(sel.id, { notes: capture });
+    setCaptureDirty(false);
+    setAssignments((prev) => prev?.map((x) => (x.id === sel.id ? { ...x, notes: capture } : x)) ?? prev);
+  }
+
+  async function addAction() {
+    if (!aTitle.trim() || !aWho) return;
+    setASaving(true);
+    const iso = aWhen ? new Date(aWhen).toISOString() : null;
+    const r = await createAssignmentAction({
+      member_id: aWho,
+      title: aTitle,
+      ref_type: "meeting",
+      ref_id: meeting.id,
+      // The follow-up time doubles as the deadline and the reminder.
+      deadline: iso,
+      remind_at: iso,
+    });
+    setASaving(false);
     if ("ok" in r && r.ok) {
-      onSaved();
-      onClose();
-    } else {
-      setError("error" in r ? r.error : "Couldn't save the meeting.");
+      setATitle("");
+      setAWhen("");
+      loadActions();
+      loadAssignments();
     }
   }
 
-  if (!canManage) {
-    return (
-      <Dialog open={open} onClose={onClose} title={meeting?.title ?? "Meeting"}>
-        <div className="flex max-h-[70vh] flex-col gap-2 overflow-y-auto pr-1">
-          <div className="text-xs text-muted-foreground">{meeting ? fmtDate(meeting.meeting_date) : ""}</div>
-          {meeting?.attendee_names.length ? (
-            <div className="text-xs text-muted-foreground">Attendees: {meeting.attendee_names.join(", ")}</div>
-          ) : null}
-          <div className="max-h-[45vh] overflow-y-auto whitespace-pre-wrap rounded-lg border border-border bg-muted/30 p-3 text-sm">
-            {meeting?.notes || "No notes."}
-          </div>
-          {meeting && <MeetingTasksSection meetingId={meeting.id} />}
-        </div>
-      </Dialog>
-    );
+  async function addDecision() {
+    const text = dInput.trim();
+    if (!text) return;
+    const next = [...decisions, text];
+    setDecisions(next);
+    setDInput("");
+    await updateTeamMeetingAction(meeting.id, { decisions: next });
+    onMeetingChanged();
+  }
+  async function removeDecision(i: number) {
+    const next = decisions.filter((_, idx) => idx !== i);
+    setDecisions(next);
+    await updateTeamMeetingAction(meeting.id, { decisions: next });
+    onMeetingChanged();
   }
 
   return (
-    <Dialog open={open} onClose={onClose} title={meeting ? "Meeting notes" : "New meeting"}>
-      <div className="flex max-h-[70vh] flex-col gap-3 overflow-y-auto pr-1">
-        <div className="grid grid-cols-[1fr_auto] gap-3">
-          <div>
-            <Label>Title *</Label>
-            <Input value={title} onChange={(e) => setTitle(e.target.value)} placeholder="Weekly sync" />
-          </div>
-          <div>
-            <Label>Date</Label>
-            <Input type="date" value={date} onChange={(e) => setDate(e.target.value)} />
-          </div>
-        </div>
-        <div>
-          <Label>Attendees</Label>
-          <div className="mt-1 flex flex-wrap gap-1.5">
-            {members.map((m) => {
-              const on = attendeeIds.includes(m.id);
-              return (
-                <button
-                  key={m.id}
-                  type="button"
-                  onClick={() => setAttendeeIds((prev) => (on ? prev.filter((x) => x !== m.id) : [...prev, m.id]))}
-                  className={cn(
-                    "rounded-full border px-2.5 py-1 text-xs transition",
-                    on
-                      ? "border-primary bg-primary/12 text-primary"
-                      : "border-border text-muted-foreground hover:border-foreground",
-                  )}
-                >
-                  {m.name}
-                  {m.is_owner ? " (You)" : m.member_type === "advisor" ? " · Advisor" : ""}
-                </button>
-              );
-            })}
-          </div>
-        </div>
-        <div>
-          <Label>Notes</Label>
-          <Textarea
-            rows={10}
-            value={notes}
-            onChange={(e) => setNotes(e.target.value)}
-            placeholder={"Discussion, decisions, and action items per person."}
-          />
-          <p className="mt-1 text-[11px] text-muted-foreground">
-            Tip: to auto-create tasks from action items, use “Import from Notion” instead of typing notes here.
-          </p>
-        </div>
-        {meeting && <MeetingTasksSection meetingId={meeting.id} />}
-        {error && <p className="text-sm text-red-600">{error}</p>}
-        <div className="mt-1 flex justify-end gap-2">
-          <Button variant="ghost" onClick={onClose}>
-            Cancel
-          </Button>
-          <Button onClick={save} disabled={saving}>
-            {saving && <Loader2 className="h-4 w-4 animate-spin" />}
-            {meeting ? "Save" : "Add meeting"}
-          </Button>
+    <div className="flex flex-col gap-3">
+      <div className="flex items-center gap-2">
+        <Button variant="ghost" size="sm" onClick={onExit}>
+          <ChevronLeft className="h-4 w-4" /> All meetings
+        </Button>
+        <div className="min-w-0">
+          <div className="truncate text-sm font-semibold">{meeting.title}</div>
+          <div className="text-[11px] text-muted-foreground">{fmtDate(meeting.meeting_date)}</div>
         </div>
       </div>
-    </Dialog>
+
+      <div className="grid grid-cols-1 gap-4 lg:grid-cols-[320px_1fr]">
+        {/* Agenda — the live board */}
+        <div className="h-max rounded-xl border border-border bg-card p-3">
+          <div className="mb-1 flex items-center gap-1.5 text-sm font-semibold">
+            <span className="inline-block h-2 w-2 animate-pulse rounded-full bg-emerald-500" /> Agenda · live board
+          </div>
+          <p className="mb-2 text-[11px] text-muted-foreground">
+            Walk the board together. Tick items as you resolve them; capture notes and decisions in place.
+          </p>
+          {assignments === null ? (
+            <div className="flex items-center gap-2 py-4 text-xs text-muted-foreground">
+              <Loader2 className="h-3.5 w-3.5 animate-spin" /> Loading…
+            </div>
+          ) : agenda.length === 0 ? (
+            <p className="py-4 text-xs text-muted-foreground">Nothing blocked, due this week, or in progress right now.</p>
+          ) : (
+            <div className="flex flex-col gap-2">
+              {agenda.map((grp) => (
+                <div key={grp.g}>
+                  <div className="px-1 py-1 text-[10.5px] font-semibold uppercase tracking-wide text-muted-foreground">
+                    {grp.g} · {grp.items.length}
+                  </div>
+                  {grp.items.map((t) => (
+                    <div
+                      key={t.id}
+                      className={cn(
+                        "flex items-center gap-2 rounded-lg border px-2 py-1.5 transition",
+                        selId === t.id ? "border-primary/30 bg-primary/8" : "border-transparent hover:bg-accent",
+                      )}
+                    >
+                      <button
+                        onClick={() => toggleDone(t)}
+                        aria-label="Toggle done"
+                        className={cn(
+                          "flex h-4 w-4 shrink-0 items-center justify-center rounded border transition",
+                          t.status === "done" ? "border-emerald-500 bg-emerald-500 text-white" : "border-border",
+                        )}
+                      >
+                        {t.status === "done" && <Check className="h-3 w-3" />}
+                      </button>
+                      <button
+                        onClick={() => setSelId(t.id)}
+                        className={cn(
+                          "min-w-0 flex-1 truncate text-left text-[12.5px] font-medium",
+                          t.status === "done" && "text-muted-foreground line-through",
+                        )}
+                      >
+                        {t.title}
+                      </button>
+                      <MAvatar member={memberById.get(t.member_id)} />
+                    </div>
+                  ))}
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+
+        {/* Now discussing + action items + decisions */}
+        <div className="flex flex-col gap-4">
+          <div className="rounded-xl border border-border bg-card p-3">
+            <div className="mb-2 text-sm font-semibold">Now discussing</div>
+            {sel ? (
+              <>
+                <div className="mb-2 flex flex-wrap items-center gap-2">
+                  <span className="text-[13.5px] font-semibold">{sel.title}</span>
+                  <span className={cn("rounded-full border px-2 py-0.5 text-[11px] font-medium", STATUS_META[sel.status].cls)}>
+                    {STATUS_META[sel.status].label}
+                  </span>
+                  {sel.member_name && (
+                    <span className="inline-flex items-center gap-1 text-[11px] text-muted-foreground">
+                      <MAvatar member={memberById.get(sel.member_id)} /> {sel.member_name}
+                    </span>
+                  )}
+                </div>
+                <Textarea
+                  rows={4}
+                  value={capture}
+                  disabled={!canManage}
+                  onChange={(e) => {
+                    setCapture(e.target.value);
+                    setCaptureDirty(true);
+                  }}
+                  placeholder="Discussion + notes for this task — saved to the task's working notes so they survive to next time."
+                />
+                {captureDirty && canManage && (
+                  <div className="mt-1 flex justify-end">
+                    <Button size="sm" onClick={saveCapture}>
+                      Save notes to task
+                    </Button>
+                  </div>
+                )}
+              </>
+            ) : (
+              <p className="text-xs text-muted-foreground">Pick an item from the agenda to discuss and take notes on it.</p>
+            )}
+          </div>
+
+          <div className="rounded-xl border border-border bg-card p-3">
+            <div className="mb-2 flex items-center gap-1.5 text-sm font-semibold">
+              <ListChecks className="h-4 w-4" /> Action items
+              <span className="text-[11px] font-normal text-muted-foreground">· assigned + reminded</span>
+            </div>
+            {actions === null ? (
+              <div className="flex items-center gap-2 text-xs text-muted-foreground">
+                <Loader2 className="h-3.5 w-3.5 animate-spin" /> Loading…
+              </div>
+            ) : actions.length === 0 ? (
+              <p className="text-xs text-muted-foreground">No action items yet. Add one below.</p>
+            ) : (
+              <div className="flex flex-col gap-1.5">
+                {actions.map((t) => (
+                  <div
+                    key={t.id}
+                    className="flex items-center justify-between gap-2 rounded-lg border border-border bg-muted/20 px-2.5 py-1.5"
+                  >
+                    <div className="min-w-0">
+                      <div className="truncate text-[13px] font-medium">{t.title}</div>
+                      <div className="flex items-center gap-1 text-[11px] text-muted-foreground">
+                        <Bell className="h-3 w-3 shrink-0" />
+                        <span className="truncate">{t.assignee_name}</span>
+                        {t.deadline && <span className="shrink-0">· reminds {fmtFollowUp(t.deadline)}</span>}
+                      </div>
+                    </div>
+                    <span className={cn("shrink-0 rounded-full border px-2 py-0.5 text-[11px] font-medium", STATUS_META[t.status].cls)}>
+                      {STATUS_META[t.status].label}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            )}
+            {canManage && (
+              <div className="mt-2 flex flex-col gap-1.5 rounded-lg border border-dashed border-border p-2 sm:flex-row sm:items-end">
+                <Input
+                  value={aTitle}
+                  onChange={(e) => setATitle(e.target.value)}
+                  placeholder="New task from this meeting…"
+                  className="min-w-0 flex-1 text-sm"
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") void addAction();
+                  }}
+                />
+                <select
+                  value={aWho}
+                  onChange={(e) => setAWho(e.target.value)}
+                  className="rounded-lg border border-border bg-card px-2 py-1.5 text-xs"
+                  aria-label="Assign to"
+                >
+                  {members.map((m) => (
+                    <option key={m.id} value={m.id}>
+                      {m.name}
+                      {m.is_owner ? " (You)" : ""}
+                    </option>
+                  ))}
+                </select>
+                <Input
+                  type="datetime-local"
+                  value={aWhen}
+                  onChange={(e) => setAWhen(e.target.value)}
+                  className="w-auto text-xs"
+                  title="Follow-up date & time"
+                />
+                <Button size="sm" onClick={addAction} disabled={aSaving || !aTitle.trim()}>
+                  {aSaving ? <Loader2 className="h-4 w-4 animate-spin" /> : <Plus className="h-4 w-4" />} Assign
+                </Button>
+              </div>
+            )}
+            <p className="mt-1 flex items-center gap-1 text-[11px] text-muted-foreground">
+              <Bell className="h-3 w-3" /> Assignees get an automatic reminder (in-app, Slack, email) as the follow-up time
+              approaches — and it shows on the team board.
+            </p>
+          </div>
+
+          <div className="rounded-xl border border-border bg-card p-3">
+            <div className="mb-2 flex items-center gap-1.5 text-sm font-semibold">
+              <Gavel className="h-4 w-4" /> Decisions
+              <span className="text-[11px] font-normal text-muted-foreground">· captured this meeting</span>
+            </div>
+            {decisions.length === 0 ? (
+              <p className="text-xs text-muted-foreground">No decisions recorded yet.</p>
+            ) : (
+              <div className="flex flex-col gap-1.5">
+                {decisions.map((d, i) => (
+                  <div
+                    key={i}
+                    className="group flex items-start justify-between gap-2 rounded-lg border border-border bg-muted/20 px-2.5 py-1.5"
+                  >
+                    <div className="flex items-start gap-2">
+                      <span className="mt-0.5 shrink-0 rounded-full bg-primary/12 px-1.5 py-0.5 text-[10px] font-semibold text-primary">
+                        Decided
+                      </span>
+                      <span className="text-[13px]">{d}</span>
+                    </div>
+                    {canManage && (
+                      <button
+                        onClick={() => removeDecision(i)}
+                        className="shrink-0 opacity-0 transition group-hover:opacity-100"
+                        aria-label="Remove decision"
+                      >
+                        <Trash2 className="h-3.5 w-3.5 text-muted-foreground" />
+                      </button>
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
+            {canManage && (
+              <div className="mt-2 flex gap-2">
+                <Input
+                  value={dInput}
+                  onChange={(e) => setDInput(e.target.value)}
+                  placeholder="Record a decision…"
+                  className="text-sm"
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") void addDecision();
+                  }}
+                />
+                <Button size="sm" onClick={addDecision} disabled={!dInput.trim()}>
+                  Add
+                </Button>
+              </div>
+            )}
+          </div>
+
+          <div className="flex justify-end">
+            <Button size="sm" onClick={onExit}>
+              <Check className="h-4 w-4" /> End &amp; save review
+            </Button>
+          </div>
+        </div>
+      </div>
+    </div>
   );
 }
 
@@ -781,7 +1026,8 @@ function NotionImportDialog({
 export function MeetingsView({ canManage, members }: { canManage: boolean; members: TeamMember[] }) {
   const [meetings, setMeetings] = useState<TeamMeeting[]>([]);
   const [loading, setLoading] = useState(true);
-  const [dialog, setDialog] = useState<{ open: boolean; meeting: TeamMeeting | null }>({ open: false, meeting: null });
+  const [activeId, setActiveId] = useState<string | null>(null);
+  const [starting, setStarting] = useState(false);
   const [importing, setImporting] = useState(false);
   const [brief, setBrief] = useState<{
     open: boolean;
@@ -791,16 +1037,36 @@ export function MeetingsView({ canManage, members }: { canManage: boolean; membe
     recipients: { name: string; email: string }[];
   }>({ open: false, loading: false, meeting: { title: "", date: "", summary: "" }, tasks: [], recipients: [] });
 
-  async function refresh() {
-    setMeetings(await listTeamMeetingsAction());
+  async function refresh(): Promise<TeamMeeting[]> {
+    const m = await listTeamMeetingsAction();
+    setMeetings(m);
     setLoading(false);
+    return m;
   }
   useEffect(() => {
     refresh();
   }, []);
 
+  const active = meetings.find((m) => m.id === activeId) ?? null;
+
+  async function startReview() {
+    setStarting(true);
+    const today = new Date();
+    const title = `Daily review — ${today.toLocaleDateString("en-US", { month: "short", day: "numeric" })}`;
+    const r = await createTeamMeetingAction({
+      title,
+      meeting_date: today.toISOString(),
+      attendee_ids: members.map((m) => m.id),
+    });
+    setStarting(false);
+    if ("ok" in r && r.ok) {
+      await refresh();
+      setActiveId(r.meeting.id);
+    }
+  }
+
   async function remove(m: TeamMeeting) {
-    if (!window.confirm(`Delete the notes for "${m.title}"?`)) return;
+    if (!window.confirm(`Delete "${m.title}" and its captured decisions?`)) return;
     setMeetings((prev) => prev.filter((x) => x.id !== m.id));
     await deleteTeamMeetingAction(m.id);
   }
@@ -827,68 +1093,102 @@ export function MeetingsView({ canManage, members }: { canManage: boolean; membe
     }));
   }
 
+  if (loading) {
+    return (
+      <div className="flex justify-center py-12 text-muted-foreground">
+        <Loader2 className="h-6 w-6 animate-spin" />
+      </div>
+    );
+  }
+
+  // Live meeting workspace — walk the board, capture, assign, decide.
+  if (active) {
+    return (
+      <MeetingWorkspace
+        meeting={active}
+        members={members}
+        canManage={canManage}
+        onExit={() => {
+          setActiveId(null);
+          refresh();
+        }}
+        onMeetingChanged={refresh}
+      />
+    );
+  }
+
   return (
     <div className="flex flex-col gap-3">
       <div className="flex items-center justify-between gap-2">
         <p className="text-xs text-muted-foreground">
-          Notes from your meetings. Import a transcript from Notion to turn action items into assigned tasks.
+          Run your standups and reviews off the live board — tick items, capture decisions, and assign action items that
+          remind themselves.
         </p>
         {canManage && (
           <div className="flex shrink-0 gap-2">
             <Button size="sm" variant="secondary" onClick={() => setImporting(true)}>
               <Sparkles className="h-4 w-4" /> Import from Notion
             </Button>
-            <Button size="sm" onClick={() => setDialog({ open: true, meeting: null })}>
-              <Plus className="h-4 w-4" /> New meeting
+            <Button size="sm" onClick={startReview} disabled={starting}>
+              {starting ? <Loader2 className="h-4 w-4 animate-spin" /> : <Play className="h-4 w-4" />} Start daily review
             </Button>
           </div>
         )}
       </div>
 
-      {loading ? (
-        <div className="flex justify-center py-12 text-muted-foreground">
-          <Loader2 className="h-6 w-6 animate-spin" />
-        </div>
-      ) : meetings.length === 0 ? (
-        <div className="mt-4 flex flex-col items-center gap-3 py-8 text-center text-muted-foreground">
+      {meetings.length === 0 ? (
+        <div className="mt-4 flex flex-col items-center gap-3 py-10 text-center text-muted-foreground">
           <NotebookPen className="h-9 w-9 opacity-40" />
-          <p className="max-w-sm text-sm">No meeting notes yet.</p>
+          <p className="max-w-sm text-sm">
+            No reviews yet. Start a daily review to walk the board with your team, capture decisions, and hand out action
+            items.
+          </p>
+          {canManage && (
+            <Button size="sm" onClick={startReview} disabled={starting}>
+              {starting ? <Loader2 className="h-4 w-4 animate-spin" /> : <Play className="h-4 w-4" />} Start daily review
+            </Button>
+          )}
         </div>
       ) : (
         <div className="flex flex-col gap-2">
+          <div className="text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">Past reviews</div>
           {meetings.map((m) => (
             <Card key={m.id} className="group flex items-start gap-3 p-3">
               <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-primary/12 text-primary">
                 <NotebookPen className="h-4 w-4" />
               </div>
-              <button className="min-w-0 flex-1 text-left" onClick={() => setDialog({ open: true, meeting: m })}>
+              <button className="min-w-0 flex-1 text-left" onClick={() => setActiveId(m.id)}>
                 <div className="truncate text-sm font-medium">{m.title}</div>
                 <div className="flex items-center gap-1.5 text-[11px] text-muted-foreground">
                   <CalendarDays className="h-3 w-3" /> {fmtDate(m.meeting_date)}
                   {m.attendee_names.length > 0 && <span>· {m.attendee_names.join(", ")}</span>}
                 </div>
-                {m.notes && <p className="mt-1 line-clamp-2 text-xs text-muted-foreground">{m.notes}</p>}
-                {m.task_rollup && m.task_rollup.total > 0 && (
-                  <div className="mt-1.5 flex flex-wrap items-center gap-1.5 text-[11px]">
+                <div className="mt-1.5 flex flex-wrap items-center gap-1.5 text-[11px]">
+                  {m.task_rollup && m.task_rollup.total > 0 && (
+                    <>
+                      <span className="inline-flex items-center gap-1 rounded-full border border-border bg-muted/40 px-2 py-0.5 text-muted-foreground">
+                        <ListChecks className="h-3 w-3" />
+                        {m.task_rollup.total} task{m.task_rollup.total === 1 ? "" : "s"}
+                      </span>
+                      {m.task_rollup.done > 0 && (
+                        <span className="rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2 py-0.5 font-medium text-emerald-700 dark:text-emerald-400">
+                          {m.task_rollup.done} done
+                        </span>
+                      )}
+                      {m.task_rollup.open > 0 && (
+                        <span className="rounded-full border border-sky-500/30 bg-sky-500/10 px-2 py-0.5 font-medium text-sky-700 dark:text-sky-400">
+                          {m.task_rollup.open} open
+                        </span>
+                      )}
+                    </>
+                  )}
+                  {m.decisions.length > 0 && (
                     <span className="inline-flex items-center gap-1 rounded-full border border-border bg-muted/40 px-2 py-0.5 text-muted-foreground">
-                      <ListChecks className="h-3 w-3" />
-                      {m.task_rollup.total} task{m.task_rollup.total === 1 ? "" : "s"}
+                      <Gavel className="h-3 w-3" />
+                      {m.decisions.length} decision{m.decisions.length === 1 ? "" : "s"}
                     </span>
-                    {m.task_rollup.done > 0 && (
-                      <span className="rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2 py-0.5 font-medium text-emerald-700 dark:text-emerald-400">
-                        {m.task_rollup.done} done
-                      </span>
-                    )}
-                    {m.task_rollup.open > 0 && (
-                      <span className="rounded-full border border-sky-500/30 bg-sky-500/10 px-2 py-0.5 font-medium text-sky-700 dark:text-sky-400">
-                        {m.task_rollup.open} open
-                      </span>
-                    )}
-                    {m.task_rollup.people.length > 0 && (
-                      <span className="truncate text-muted-foreground">· {m.task_rollup.people.join(", ")}</span>
-                    )}
-                  </div>
-                )}
+                  )}
+                </div>
               </button>
               {canManage && (
                 <div className="flex shrink-0 items-center gap-1">
@@ -915,15 +1215,6 @@ export function MeetingsView({ canManage, members }: { canManage: boolean; membe
           ))}
         </div>
       )}
-
-      <MeetingDialog
-        open={dialog.open}
-        meeting={dialog.meeting}
-        members={members}
-        canManage={canManage}
-        onClose={() => setDialog({ open: false, meeting: null })}
-        onSaved={refresh}
-      />
 
       <NotionImportDialog
         open={importing}

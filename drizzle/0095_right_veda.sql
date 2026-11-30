@@ -1,0 +1,1 @@
+ALTER TABLE "team_meetings" ADD COLUMN "decisions" text[] DEFAULT '{}' NOT NULL;

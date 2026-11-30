@@ -1,18 +1,13 @@
 "use client";
 
 import { useEffect, useMemo, useState } from "react";
-import { useRouter } from "next/navigation";
 import {
-  ArrowUpRight,
-  CalendarClock,
   Check,
   Copy,
   Link2,
   Loader2,
   Mail,
   Pencil,
-  Plus,
-  Sparkles,
   Trash2,
   UserPlus,
   UsersRound,
@@ -25,42 +20,25 @@ import { Segmented } from "@/components/ui/segmented";
 import { Dialog } from "@/components/ui/dialog";
 import { cn } from "@/lib/cn";
 import {
-  createAssignmentAction,
-  createHumanProjectAction,
   createTeamMemberAction,
-  deleteAssignmentAction,
-  deleteHumanProjectAction,
   deleteTeamMemberAction,
-  getAssignedProjectsAction,
   inviteTeamMemberAction,
   listAssignmentsAction,
-  listHumanProjectsAction,
   getMemberWorkloadsAction,
   getSeatUsageAction,
   listInvitesAction,
   listTeamMembersAction,
   setMemberPageAccessAction,
   setTeamMemberOrgAction,
-  updateAssignmentAction,
-  updateHumanProjectAction,
   updateTeamMemberAction,
 } from "@/app/actions";
 import { MEMBER_DEFAULT_KEYS, MEMBER_TOGGLEABLE } from "@/lib/access/pages";
-import type {
-  AssignmentStatus,
-  HumanProject,
-  HumanProjectStatus,
-  Project,
-  TeamAssignment,
-  MemberType,
-  TeamMember,
-  TeamRole,
-} from "@/lib/types";
+import type { MemberType, TeamAssignment, TeamMember, TeamRole } from "@/lib/types";
 import { GoalsView } from "./goals-view";
 import { DocsView } from "@/components/team/docs-view";
-import { ChatView } from "@/components/team/chat-view";
 import { CalendarView } from "@/components/team/calendar-view";
 import { MeetingsView } from "@/components/team/meetings-view";
+import { OperatingBoard } from "@/components/team/operating-board";
 
 const ACCENTS = ["indigo", "sky", "emerald", "amber", "rose", "violet", "slate"] as const;
 const ACCENT_BG: Record<string, string> = {
@@ -72,13 +50,6 @@ const ACCENT_BG: Record<string, string> = {
   violet: "bg-violet-500",
   slate: "bg-slate-500",
 };
-
-const STATUSES: { key: AssignmentStatus; label: string; tint: string }[] = [
-  { key: "assigned", label: "Assigned", tint: "text-muted-foreground" },
-  { key: "in_progress", label: "In progress", tint: "text-sky-600 dark:text-sky-400" },
-  { key: "blocked", label: "Blocked", tint: "text-amber-600 dark:text-amber-400" },
-  { key: "done", label: "Done", tint: "text-success" },
-];
 
 function initials(name: string): string {
   return name
@@ -102,14 +73,6 @@ function Avatar({ member, size = "md" }: { member: Pick<TeamMember, "name" | "em
       {member.emoji || initials(member.name) || "?"}
     </div>
   );
-}
-
-function fmtDate(iso: string): string {
-  try {
-    return new Date(iso).toLocaleDateString("en-US", { month: "short", day: "numeric" });
-  } catch {
-    return iso.slice(0, 10);
-  }
 }
 
 // ── Member dialog ───────────────────────────────────────────────────────────
@@ -530,403 +493,65 @@ function MemberDialog({
   );
 }
 
-// ── Handoff dialog ──────────────────────────────────────────────────────────
-
-function HandoffDialog({
-  open,
-  members,
-  onClose,
-  onSaved,
-}: {
-  open: boolean;
-  members: TeamMember[];
-  onClose: () => void;
-  onSaved: () => void;
-}) {
-  const [memberId, setMemberId] = useState("");
-  const [title, setTitle] = useState("");
-  const [note, setNote] = useState("");
-  const [deadline, setDeadline] = useState("");
-  const [saving, setSaving] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-
-  useEffect(() => {
-    if (!open) return;
-    setMemberId(members[0]?.id ?? "");
-    setTitle("");
-    setNote("");
-    setDeadline("");
-    setError(null);
-  }, [open, members]);
-
-  async function save() {
-    if (!memberId) {
-      setError("Pick a team member.");
-      return;
-    }
-    if (!title.trim()) {
-      setError("Give the handoff a title.");
-      return;
-    }
-    setSaving(true);
-    setError(null);
-    const r = await createAssignmentAction({
-      member_id: memberId,
-      title,
-      handoff_note: note,
-      deadline: deadline || null,
-    });
-    setSaving(false);
-    if ("ok" in r && r.ok) {
-      onSaved();
-      onClose();
-    } else {
-      setError("error" in r ? r.error : "Couldn't create the handoff.");
-    }
-  }
-
-  return (
-    <Dialog open={open} onClose={onClose} title="Hand off work">
-      <div className="flex flex-col gap-3">
-        <div>
-          <Label>Assign to</Label>
-          <Select value={memberId} onChange={(e) => setMemberId(e.target.value)}>
-            {members.map((m) => (
-              <option key={m.id} value={m.id}>
-                {m.name}
-                {m.role_title ? ` — ${m.role_title}` : ""}
-              </option>
-            ))}
-          </Select>
-        </div>
-        <div>
-          <Label>What needs doing *</Label>
-          <Input value={title} onChange={(e) => setTitle(e.target.value)} placeholder="Draft the Q3 launch email sequence" />
-        </div>
-        <div>
-          <Label>Handoff note</Label>
-          <Textarea
-            rows={3}
-            value={note}
-            onChange={(e) => setNote(e.target.value)}
-            placeholder="Context, links, what done looks like…"
-          />
-        </div>
-        <div className="w-48">
-          <Label>Deadline</Label>
-          <Input type="date" value={deadline} onChange={(e) => setDeadline(e.target.value)} />
-        </div>
-        {error && <p className="text-sm text-red-600">{error}</p>}
-        <div className="mt-1 flex justify-end gap-2">
-          <Button variant="ghost" onClick={onClose}>
-            Cancel
-          </Button>
-          <Button onClick={save} disabled={saving}>
-            {saving && <Loader2 className="h-4 w-4 animate-spin" />}
-            Hand off
-          </Button>
-        </div>
-      </div>
-    </Dialog>
-  );
-}
-
-// ── Human project dialog ─────────────────────────────────────────────────────
-
-const PROJECT_STATUSES: { key: HumanProjectStatus; label: string }[] = [
-  { key: "active", label: "Active" },
-  { key: "on_hold", label: "On hold" },
-  { key: "done", label: "Done" },
-];
-const PROJECT_STATUS_LABEL: Record<HumanProjectStatus, string> = {
-  active: "Active",
-  on_hold: "On hold",
-  done: "Done",
-};
-const PROJECT_STATUS_TINT: Record<HumanProjectStatus, string> = {
-  active: "text-sky-600 dark:text-sky-400",
-  on_hold: "text-amber-600 dark:text-amber-400",
-  done: "text-success",
-};
-
-function HumanProjectDialog({
-  open,
-  project,
-  members,
-  onClose,
-  onSaved,
-}: {
-  open: boolean;
-  project: HumanProject | null;
-  members: TeamMember[];
-  onClose: () => void;
-  onSaved: () => void;
-}) {
-  const managers = useMemo(() => members.filter((m) => m.team_role === "manager"), [members]);
-  const [title, setTitle] = useState("");
-  const [summary, setSummary] = useState("");
-  const [status, setStatus] = useState<HumanProjectStatus>("active");
-  const [deadline, setDeadline] = useState("");
-  const [lead, setLead] = useState("");
-  const [manager, setManager] = useState("");
-  const [saving, setSaving] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-
-  useEffect(() => {
-    if (!open) return;
-    setError(null);
-    setTitle(project?.title ?? "");
-    setSummary(project?.summary ?? "");
-    setStatus(project?.status ?? "active");
-    setDeadline(project?.deadline ? project.deadline.slice(0, 10) : "");
-    setLead(project?.lead_member_id ?? "");
-    setManager(project?.manager_member_id ?? "");
-  }, [open, project]);
-
-  async function save() {
-    if (!title.trim()) {
-      setError("Give the project a title.");
-      return;
-    }
-    setSaving(true);
-    setError(null);
-    const payload = {
-      title,
-      summary,
-      status,
-      deadline: deadline || null,
-      lead_member_id: lead || null,
-      manager_member_id: manager || null,
-    };
-    const r = project
-      ? await updateHumanProjectAction(project.id, payload)
-      : await createHumanProjectAction(payload);
-    setSaving(false);
-    if ("ok" in r && r.ok) {
-      onSaved();
-      onClose();
-    } else {
-      setError("error" in r ? r.error : "Couldn't save the project.");
-    }
-  }
-
-  return (
-    <Dialog open={open} onClose={onClose} title={project ? "Edit project" : "New project"}>
-      <div className="flex flex-col gap-3">
-        <div>
-          <Label>Title *</Label>
-          <Input value={title} onChange={(e) => setTitle(e.target.value)} placeholder="Q3 product launch" />
-        </div>
-        <div>
-          <Label>What it is / the goal</Label>
-          <Textarea
-            rows={3}
-            value={summary}
-            onChange={(e) => setSummary(e.target.value)}
-            placeholder="Ship the launch: landing page, email sequence, and press outreach."
-          />
-        </div>
-        <div className="grid grid-cols-2 gap-3">
-          <div>
-            <Label>Lead (owns it)</Label>
-            <Select value={lead} onChange={(e) => setLead(e.target.value)}>
-              <option value="">Owner (you)</option>
-              {members.map((m) => (
-                <option key={m.id} value={m.id}>
-                  {m.name}
-                </option>
-              ))}
-            </Select>
-          </div>
-          <div>
-            <Label>Manager (oversees)</Label>
-            <Select value={manager} onChange={(e) => setManager(e.target.value)}>
-              <option value="">— none —</option>
-              {managers.map((m) => (
-                <option key={m.id} value={m.id}>
-                  {m.name}
-                </option>
-              ))}
-            </Select>
-          </div>
-        </div>
-        <div className="grid grid-cols-2 gap-3">
-          <div>
-            <Label>Status</Label>
-            <Select value={status} onChange={(e) => setStatus(e.target.value as HumanProjectStatus)}>
-              {PROJECT_STATUSES.map((s) => (
-                <option key={s.key} value={s.key}>
-                  {s.label}
-                </option>
-              ))}
-            </Select>
-          </div>
-          <div>
-            <Label>Deadline</Label>
-            <Input type="date" value={deadline} onChange={(e) => setDeadline(e.target.value)} />
-          </div>
-        </div>
-        {error && <p className="text-sm text-red-600">{error}</p>}
-        <div className="mt-1 flex justify-end gap-2">
-          <Button variant="ghost" onClick={onClose}>
-            Cancel
-          </Button>
-          <Button onClick={save} disabled={saving}>
-            {saving && <Loader2 className="h-4 w-4 animate-spin" />}
-            {project ? "Save" : "Create project"}
-          </Button>
-        </div>
-      </div>
-    </Dialog>
-  );
-}
-
-// ── Board cards ──────────────────────────────────────────────────────────────
-
-function aiStatusLabel(s: Project["status"]): string {
-  return s === "planning"
-    ? "Plan review"
-    : s === "active"
-      ? "In progress"
-      : s === "done"
-        ? "Complete"
-        : s === "blocked"
-          ? "Blocked"
-          : "Cancelled";
-}
-
-/** An assigned AI project on the board — live progress; click opens it in Projects. */
-function AssignedProjectCard({ project, onOpen }: { project: Project; onOpen: () => void }) {
-  const prog = project.progress ?? { total: 0, done: 0 };
-  const pct = prog.total ? Math.round((prog.done / prog.total) * 100) : 0;
-  const phases = project.plan.phases.length;
-  return (
-    <button
-      onClick={onOpen}
-      className="group flex flex-col gap-2 rounded-xl border border-border bg-card p-3 text-left shadow-sm transition hover:border-primary/40"
-    >
-      <div className="flex items-start justify-between gap-2">
-        <div className="flex min-w-0 items-center gap-1.5">
-          <span className="truncate text-sm font-medium">{project.title}</span>
-          <span className="inline-flex shrink-0 items-center gap-0.5 rounded-full bg-primary/12 px-1.5 py-0.5 text-[10px] font-semibold text-primary">
-            <Sparkles className="h-2.5 w-2.5" /> AI
-          </span>
-        </div>
-        <ArrowUpRight className="h-3.5 w-3.5 shrink-0 text-muted-foreground opacity-0 transition group-hover:opacity-100" />
-      </div>
-      <div className="flex items-center gap-2">
-        <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-muted">
-          <div className="h-full rounded-full bg-primary transition-all" style={{ width: `${pct}%` }} />
-        </div>
-        <span className="text-[10px] tabular-nums text-muted-foreground">
-          {prog.done}/{prog.total}
-        </span>
-      </div>
-      <div className="flex items-center justify-between text-[11px] text-muted-foreground">
-        <span>{aiStatusLabel(project.status)}</span>
-        {project.status === "active" && phases > 0 && (
-          <span>
-            Phase {Math.min(project.current_phase + 1, phases)}/{phases}
-          </span>
-        )}
-      </div>
-    </button>
-  );
-}
-
-/** A manual team project on the board. */
-function TeamHumanProjectCard({
-  project,
-  onEdit,
-  onDelete,
-}: {
-  project: HumanProject;
-  onEdit: () => void;
-  onDelete: () => void;
-}) {
-  return (
-    <div className="group flex flex-col gap-2 rounded-xl border border-border bg-card p-3 shadow-sm">
-      <div className="flex items-start justify-between gap-2">
-        <span className="truncate text-sm font-medium">{project.title}</span>
-        <div className="flex gap-0.5 opacity-0 transition group-hover:opacity-100">
-          <Button variant="ghost" size="icon" className="h-6 w-6" onClick={onEdit}>
-            <Pencil className="h-3.5 w-3.5 text-muted-foreground" />
-          </Button>
-          <Button variant="ghost" size="icon" className="h-6 w-6" onClick={onDelete}>
-            <Trash2 className="h-3.5 w-3.5 text-muted-foreground" />
-          </Button>
-        </div>
-      </div>
-      <div className="flex items-center justify-between text-[11px]">
-        <span className={cn("font-semibold uppercase tracking-wide", PROJECT_STATUS_TINT[project.status])}>
-          {PROJECT_STATUS_LABEL[project.status]}
-        </span>
-        <span className="text-muted-foreground">
-          {project.open_tasks}/{project.total_tasks} tasks
-        </span>
-      </div>
-      {project.deadline && (
-        <div className="inline-flex items-center gap-1 text-[11px] text-muted-foreground">
-          <CalendarClock className="h-3 w-3" /> Due {fmtDate(project.deadline)}
-        </div>
-      )}
-    </div>
-  );
-}
-
 // ── Page ────────────────────────────────────────────────────────────────────
 
+type View = "board" | "meetings" | "docs" | "goals" | "calendar" | "roster";
+
 export default function TeamPage() {
-  const router = useRouter();
-  const [view, setView] = useState<
-    "roster" | "projects" | "board" | "goals" | "docs" | "chat" | "calendar" | "meetings"
-  >("roster");
+  const [view, setView] = useState<View>("board");
   const [members, setMembers] = useState<TeamMember[]>([]);
-  const [assignments, setAssignments] = useState<TeamAssignment[]>([]);
-  const [projects, setProjects] = useState<HumanProject[]>([]);
-  const [assignedProjects, setAssignedProjects] = useState<Project[]>([]);
-  const [invites, setInvites] = useState<{ id: string; member_id: string; accept_url: string }[]>([]);
-  // Operator Lite oversight: each linked member's open-work + email-connected status.
-  const [workloads, setWorkloads] = useState<Record<string, { openTasks: number; hasEmail: boolean }>>({});
-  // Per-seat billing: teammate seats used vs. the plan allowance.
-  const [seats, setSeats] = useState<{ used: number; included: number; enforced: boolean; canAdd: boolean } | null>(null);
   const [loading, setLoading] = useState(true);
+
+  // Roster-only data, loaded the first time the Roster tab is opened (keeps the
+  // default Board landing fast — no upfront fan-out of workload/seat/invite reads).
+  const [rosterReady, setRosterReady] = useState(false);
+  const [rosterLoading, setRosterLoading] = useState(false);
+  const [assignments, setAssignments] = useState<TeamAssignment[]>([]);
+  const [invites, setInvites] = useState<{ id: string; member_id: string; accept_url: string }[]>([]);
+  const [workloads, setWorkloads] = useState<Record<string, { openTasks: number; hasEmail: boolean }>>({});
+  const [seats, setSeats] = useState<{ used: number; included: number; enforced: boolean; canAdd: boolean } | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
 
   const [memberDialog, setMemberDialog] = useState<{ open: boolean; member: TeamMember | null }>({
     open: false,
     member: null,
   });
-  const [handoffOpen, setHandoffOpen] = useState(false);
-  const [projectDialog, setProjectDialog] = useState<{ open: boolean; project: HumanProject | null }>({
-    open: false,
-    project: null,
-  });
 
-  async function refresh() {
-    const [m, a, inv, p, ap, wl, st] = await Promise.all([
-      listTeamMembersAction(),
-      listAssignmentsAction(),
-      listInvitesAction(),
-      listHumanProjectsAction(),
-      getAssignedProjectsAction(),
-      getMemberWorkloadsAction(),
-      getSeatUsageAction(),
-    ]);
-    setMembers(m);
-    setAssignments(a);
-    setInvites(inv);
-    setProjects(p);
-    setAssignedProjects(ap);
-    setWorkloads(wl);
-    setSeats(st);
+  async function loadMembers() {
+    setMembers(await listTeamMembersAction());
     setLoading(false);
   }
 
-  async function removeProject(p: HumanProject) {
-    if (!confirm(`Delete "${p.title}"? Its tasks will be kept but detached from the project.`)) return;
-    await deleteHumanProjectAction(p.id);
-    refresh();
+  async function loadRoster() {
+    setRosterLoading(true);
+    const [a, inv, wl, st] = await Promise.all([
+      listAssignmentsAction(),
+      listInvitesAction(),
+      getMemberWorkloadsAction(),
+      getSeatUsageAction(),
+    ]);
+    setAssignments(a);
+    setInvites(inv);
+    setWorkloads(wl);
+    setSeats(st);
+    setRosterReady(true);
+    setRosterLoading(false);
+  }
+
+  useEffect(() => {
+    loadMembers();
+  }, []);
+
+  // Fetch the roster extras lazily the first time the tab is shown.
+  useEffect(() => {
+    if (view === "roster" && !rosterReady && !rosterLoading) void loadRoster();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [view, rosterReady]);
+
+  /** After a member change, refresh the roster (members + extras if loaded). */
+  async function refreshRoster() {
+    await loadMembers();
+    if (rosterReady) await loadRoster();
   }
 
   const inviteByMember = useMemo(() => {
@@ -947,25 +572,10 @@ export default function TeamPage() {
     }
   }
 
-  useEffect(() => {
-    refresh();
-  }, []);
-
-  const byStatus = useMemo(() => {
-    const map: Record<AssignmentStatus, TeamAssignment[]> = {
-      assigned: [],
-      in_progress: [],
-      blocked: [],
-      done: [],
-    };
-    for (const a of assignments) map[a.status]?.push(a);
-    return map;
-  }, [assignments]);
-
   async function removeMember(m: TeamMember) {
     if (!confirm(`Remove ${m.name} from the team? Their handoffs will be deleted too.`)) return;
     await deleteTeamMemberAction(m.id);
-    refresh();
+    refreshRoster();
   }
 
   const teammates = members.filter((m) => m.member_type !== "advisor");
@@ -1041,8 +651,8 @@ export default function TeamPage() {
             {m.member_type === "advisor"
               ? "Strategic advisor"
               : open > 0
-                ? `${open} open handoff${open === 1 ? "" : "s"}`
-                : "No open handoffs"}
+                ? `${open} open task${open === 1 ? "" : "s"}`
+                : "No open tasks"}
           </span>
           {m.status === "invited" && inviteByMember.has(m.id) ? (
             <button
@@ -1061,48 +671,34 @@ export default function TeamPage() {
     );
   };
 
-  async function setAssignmentStatus(id: string, status: AssignmentStatus) {
-    setAssignments((prev) => prev.map((a) => (a.id === id ? { ...a, status } : a)));
-    await updateAssignmentAction(id, { status });
-  }
-
-  async function removeAssignment(id: string) {
-    setAssignments((prev) => prev.filter((a) => a.id !== id));
-    await deleteAssignmentAction(id);
-  }
-
   return (
     <>
       <PageHeader
         title="Team"
-        description="Your team's profiles and the work handed off to them."
+        description="Your team's operating board — projects, meetings, goals, and who's doing what."
         actions={
           <div className="flex items-center gap-2">
             <Segmented
               options={[
-                { value: "roster", label: "Roster" },
-                { value: "projects", label: "Board" },
-                { value: "goals", label: "Goals" },
-                { value: "calendar", label: "Calendar" },
+                { value: "board", label: "Board" },
                 { value: "meetings", label: "Meetings" },
-                { value: "chat", label: "Chat" },
+                { value: "goals", label: "Goals" },
                 { value: "docs", label: "Docs" },
-                { value: "board", label: "Handoffs" },
+                { value: "calendar", label: "Calendar" },
+                { value: "roster", label: "Roster" },
               ]}
               value={view}
-              onChange={(v) =>
-                setView(
-                  v as "roster" | "projects" | "board" | "goals" | "docs" | "chat" | "calendar" | "meetings",
-                )
-              }
+              onChange={(v) => setView(v as View)}
             />
-            {view === "roster" ? (
+            {view === "roster" && (
               <div className="flex items-center gap-2.5">
                 {seats && seats.included > 0 && (
                   <span
                     className={cn(
                       "text-[12px] tabular-nums",
-                      seats.enforced && seats.used >= seats.included ? "font-medium text-amber-600 dark:text-amber-400" : "text-muted-foreground",
+                      seats.enforced && seats.used >= seats.included
+                        ? "font-medium text-amber-600 dark:text-amber-400"
+                        : "text-muted-foreground",
                     )}
                     title="Team seats used on your plan"
                   >
@@ -1113,18 +709,6 @@ export default function TeamPage() {
                   <UserPlus className="h-4 w-4" /> Add member
                 </Button>
               </div>
-            ) : view === "projects" ? (
-              <Button size="sm" onClick={() => setProjectDialog({ open: true, project: null })}>
-                <Plus className="h-4 w-4" /> New project
-              </Button>
-            ) : view === "goals" ||
-              view === "docs" ||
-              view === "chat" ||
-              view === "calendar" ||
-              view === "meetings" ? null : (
-              <Button size="sm" onClick={() => setHandoffOpen(true)} disabled={!members.length}>
-                <Plus className="h-4 w-4" /> Hand off
-              </Button>
             )}
           </div>
         }
@@ -1134,16 +718,20 @@ export default function TeamPage() {
           <div className="flex justify-center py-16 text-muted-foreground">
             <Loader2 className="h-6 w-6 animate-spin" />
           </div>
+        ) : view === "board" ? (
+          <OperatingBoard members={members} canManage />
+        ) : view === "meetings" ? (
+          <MeetingsView canManage members={members} />
         ) : view === "goals" ? (
           <GoalsView members={members} />
         ) : view === "docs" ? (
           <DocsView canManage isOwner />
-        ) : view === "chat" ? (
-          <ChatView canManage />
         ) : view === "calendar" ? (
           <CalendarView canManage members={members} googleCalendar />
-        ) : view === "meetings" ? (
-          <MeetingsView canManage members={members} />
+        ) : rosterLoading && !rosterReady ? (
+          <div className="flex justify-center py-16 text-muted-foreground">
+            <Loader2 className="h-6 w-6 animate-spin" />
+          </div>
         ) : members.length === 0 ? (
           <div className="mt-10 flex flex-col items-center gap-3 text-center text-muted-foreground">
             <UsersRound className="h-10 w-10 opacity-40" />
@@ -1155,7 +743,7 @@ export default function TeamPage() {
               <UserPlus className="h-4 w-4" /> Add your first member
             </Button>
           </div>
-        ) : view === "roster" ? (
+        ) : (
           <div className="flex flex-col gap-6">
             {teammates.length > 0 && (
               <div>
@@ -1178,137 +766,6 @@ export default function TeamPage() {
               </div>
             )}
           </div>
-        ) : view === "projects" ? (
-          <div className="flex flex-col gap-6">
-            <p className="text-xs text-muted-foreground">
-              Every project your team is running — assigned AI projects (live progress) and manual team projects —
-              grouped by who owns it. Click an AI project to open it.
-            </p>
-            {members
-              .filter((m) => m.status !== "inactive")
-              .map((m) => {
-                const ai = assignedProjects.filter((p) => p.assigned_member_id === m.id);
-                const human = projects.filter((hp) => hp.lead_member_id === m.id || hp.manager_member_id === m.id);
-                const count = ai.length + human.length;
-                return (
-                  <div key={m.id} className="flex flex-col gap-2.5">
-                    <div className="flex items-center gap-2">
-                      <Avatar member={m} size="sm" />
-                      <span className="font-semibold">{m.name}</span>
-                      {m.team_role === "manager" && (
-                        <span className="rounded-full bg-primary/12 px-1.5 py-0.5 text-[10px] font-semibold text-primary">
-                          Manager
-                        </span>
-                      )}
-                      <span className="text-xs text-muted-foreground">
-                        · {count} project{count === 1 ? "" : "s"}
-                      </span>
-                    </div>
-                    {count === 0 ? (
-                      <p className="pl-1 text-xs text-muted-foreground">Nothing assigned yet.</p>
-                    ) : (
-                      <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3">
-                        {ai.map((p) => (
-                          <AssignedProjectCard
-                            key={p.id}
-                            project={p}
-                            onOpen={() => router.push(`/projects?open=${p.id}`)}
-                          />
-                        ))}
-                        {human.map((hp) => (
-                          <TeamHumanProjectCard
-                            key={hp.id}
-                            project={hp}
-                            onEdit={() => setProjectDialog({ open: true, project: hp })}
-                            onDelete={() => removeProject(hp)}
-                          />
-                        ))}
-                      </div>
-                    )}
-                  </div>
-                );
-              })}
-            {(() => {
-              const ownerRun = projects.filter((hp) => !hp.lead_member_id && !hp.manager_member_id);
-              if (!ownerRun.length) return null;
-              return (
-                <div className="flex flex-col gap-2.5">
-                  <div className="flex items-center gap-2">
-                    <div className="flex h-8 w-8 items-center justify-center rounded-full bg-muted text-xs font-semibold text-muted-foreground">
-                      —
-                    </div>
-                    <span className="font-semibold">Owner-run</span>
-                    <span className="text-xs text-muted-foreground">
-                      · {ownerRun.length} project{ownerRun.length === 1 ? "" : "s"}
-                    </span>
-                  </div>
-                  <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3">
-                    {ownerRun.map((hp) => (
-                      <TeamHumanProjectCard
-                        key={hp.id}
-                        project={hp}
-                        onEdit={() => setProjectDialog({ open: true, project: hp })}
-                        onDelete={() => removeProject(hp)}
-                      />
-                    ))}
-                  </div>
-                </div>
-              );
-            })()}
-          </div>
-        ) : (
-          <div className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-4">
-            {STATUSES.map((col) => (
-              <div key={col.key} className="flex flex-col gap-2">
-                <div className={cn("flex items-center gap-1.5 px-1 text-xs font-semibold uppercase tracking-wide", col.tint)}>
-                  {col.label}
-                  <span className="text-muted-foreground">{byStatus[col.key].length}</span>
-                </div>
-                <div className="flex flex-col gap-2">
-                  {byStatus[col.key].map((a) => (
-                    <Card key={a.id} className="group flex flex-col gap-2 p-3">
-                      <div className="flex items-start justify-between gap-2">
-                        <div className="text-sm font-medium leading-snug">{a.title}</div>
-                        <Button
-                          variant="ghost"
-                          size="icon"
-                          className="h-6 w-6 shrink-0 opacity-0 group-hover:opacity-100"
-                          onClick={() => removeAssignment(a.id)}
-                        >
-                          <Trash2 className="h-3.5 w-3.5 text-muted-foreground" />
-                        </Button>
-                      </div>
-                      {a.handoff_note && <p className="line-clamp-3 text-xs text-muted-foreground">{a.handoff_note}</p>}
-                      <div className="flex items-center gap-2 text-xs text-muted-foreground">
-                        <span className="truncate font-medium text-foreground">{a.member_name}</span>
-                        {a.deadline && (
-                          <span className="inline-flex items-center gap-1">
-                            <CalendarClock className="h-3 w-3" /> {fmtDate(a.deadline)}
-                          </span>
-                        )}
-                      </div>
-                      <Select
-                        value={a.status}
-                        onChange={(e) => setAssignmentStatus(a.id, e.target.value as AssignmentStatus)}
-                        className="h-8 text-xs"
-                      >
-                        {STATUSES.map((s) => (
-                          <option key={s.key} value={s.key}>
-                            {s.label}
-                          </option>
-                        ))}
-                      </Select>
-                    </Card>
-                  ))}
-                  {byStatus[col.key].length === 0 && (
-                    <div className="rounded-lg border border-dashed border-border py-6 text-center text-xs text-muted-foreground">
-                      —
-                    </div>
-                  )}
-                </div>
-              </div>
-            ))}
-          </div>
         )}
       </PageBody>
 
@@ -1317,15 +774,7 @@ export default function TeamPage() {
         member={memberDialog.member}
         allMembers={members}
         onClose={() => setMemberDialog({ open: false, member: null })}
-        onSaved={refresh}
-      />
-      <HandoffDialog open={handoffOpen} members={members} onClose={() => setHandoffOpen(false)} onSaved={refresh} />
-      <HumanProjectDialog
-        open={projectDialog.open}
-        project={projectDialog.project}
-        members={members}
-        onClose={() => setProjectDialog({ open: false, project: null })}
-        onSaved={refresh}
+        onSaved={refreshRoster}
       />
     </>
   );

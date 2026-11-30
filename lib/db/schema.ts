@@ -880,13 +880,48 @@ export const teamAssignments = pgTable(
     // who delegated it (a manager's member id; null = owner-created).
     project_id: uuid("project_id"),
     created_by_member_id: uuid("created_by_member_id"),
+    // Operating Board: which custom workflow column (stage key) this task sits in
+    // within its project. "" = unplaced (the board falls back to status grouping).
+    stage: text("stage").notNull().default(""),
+    // The team's working notes on the task, updated day to day (Markdown). Distinct
+    // from handoff_note, which is the original context it was handed off with.
+    notes: text("notes").notNull().default(""),
+    // Follow-up reminder: when set, the assignee is pinged at/after this time. The
+    // sweep stamps last_reminded_at so a given remind_at only fires once.
+    remind_at: timestamp("remind_at", { withTimezone: true }),
+    last_reminded_at: timestamp("last_reminded_at", { withTimezone: true }),
     created_at: createdAt,
     updated_at: updatedAt,
   },
   (t) => [
     index("team_assignments_ws_idx").on(t.workspace_id, t.created_at),
     index("team_assignments_member_idx").on(t.member_id),
+    index("team_assignments_remind_idx").on(t.remind_at),
   ],
+);
+
+/**
+ * Operating Board history — an append-only log of what happened to a team task
+ * (creation, status/stage changes, note edits, reminders). Powers the task-drawer
+ * timeline and the daily snapshot, so progress survives someone overwriting a field.
+ */
+export const teamAssignmentEvents = pgTable(
+  "team_assignment_events",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    workspace_id: uuid("workspace_id")
+      .notNull()
+      .references(() => workspaces.id, { onDelete: "cascade" }),
+    assignment_id: uuid("assignment_id").notNull(),
+    // created | status | stage | note | reminder | reassign
+    kind: text("kind").notNull().default("status"),
+    from_label: text("from_label").notNull().default(""),
+    to_label: text("to_label").notNull().default(""),
+    detail: text("detail").notNull().default(""),
+    actor_name: text("actor_name").notNull().default(""),
+    created_at: createdAt,
+  },
+  (t) => [index("team_assignment_events_idx").on(t.workspace_id, t.assignment_id, t.created_at)],
 );
 
 /**
@@ -911,6 +946,9 @@ export const humanProjects = pgTable(
     manager_member_id: uuid("manager_member_id"),
     source: text("source").$type<"manual" | "ai_handoff">().notNull().default("manual"),
     source_project_id: uuid("source_project_id"),
+    // Operating Board: custom per-project workflow columns, ordered. Empty = the
+    // default stages (see DEFAULT_PROJECT_STAGES in lib/agents/team.ts).
+    stages: jsonb("stages").$type<{ key: string; label: string }[]>().notNull().default([]),
     created_at: createdAt,
     updated_at: updatedAt,
   },
@@ -957,6 +995,8 @@ export const teamDocuments = pgTable(
     kind: text("kind").$type<"link" | "note">().notNull().default("link"),
     url: text("url").notNull().default(""),
     content: text("content").notNull().default(""),
+    // Optional link to a human_projects container — the project's "folder".
+    project_id: uuid("project_id"),
     created_by_member_id: uuid("created_by_member_id"),
     created_by_name: text("created_by_name").notNull().default(""),
     created_at: createdAt,
@@ -1099,6 +1139,8 @@ export const teamMeetings = pgTable(
     title: text("title").notNull().default(""),
     meeting_date: timestamp("meeting_date", { withTimezone: true }).notNull().defaultNow(),
     notes: text("notes").notNull().default(""),
+    // Decisions captured during the meeting/daily review (one string per decision).
+    decisions: text("decisions").array().notNull().default([]),
     attendee_ids: uuid("attendee_ids").array().notNull().default([]),
     created_by_member_id: uuid("created_by_member_id"),
     created_at: createdAt,

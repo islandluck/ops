@@ -245,8 +245,31 @@ export interface TeamAssignment {
   /** Phase 2: the human project this task belongs to (null = standalone). */
   project_id: string | null;
   project_title: string | null;
+  /** Operating Board: the custom workflow column (stage key) within the project. */
+  stage: string;
+  /** The team's working notes on the task (Markdown), updated day to day. */
+  notes: string;
+  /** Follow-up reminder time — the assignee is pinged at/after this (null = none). */
+  remind_at: string | null;
   /** Who delegated it (a manager's member id; null = owner-created). */
   created_by_member_id: string | null;
+  created_at: string;
+}
+
+/** A custom workflow column for a project's Operating Board. */
+export interface ProjectStage {
+  key: string;
+  label: string;
+}
+
+/** One entry in a team task's history timeline (Operating Board). */
+export interface AssignmentEvent {
+  id: string;
+  kind: "created" | "status" | "stage" | "note" | "reminder" | "reassign";
+  from_label: string;
+  to_label: string;
+  detail: string;
+  actor_name: string;
   created_at: string;
 }
 
@@ -269,6 +292,8 @@ export interface HumanProject {
   source: HumanProjectSource;
   /** The AI project it was projected from (sanitized), if any. */
   source_project_id: string | null;
+  /** Custom per-project workflow columns, ordered (resolved — defaults if unset). */
+  stages: ProjectStage[];
   open_tasks: number;
   total_tasks: number;
   created_at: string;
@@ -301,6 +326,8 @@ export interface TeamDocument {
   kind: TeamDocumentKind;
   url: string;
   content: string;
+  /** Optional project this doc is filed under (null = general team library). */
+  project_id: string | null;
   created_by_name: string;
   created_at: string;
 }
@@ -415,6 +442,8 @@ export interface TeamMeeting {
   title: string;
   meeting_date: string;
   notes: string;
+  /** Decisions captured during the meeting / daily review. */
+  decisions: string[];
   attendee_ids: string[];
   attendee_names: string[];
   created_at: string;

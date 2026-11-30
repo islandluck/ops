@@ -211,6 +211,7 @@ import {
   getPortalData,
   getWorkspaceRole,
   isProjectAssignedToMember,
+  listAssignmentEvents,
   listAssignments,
   listChatChannels,
   listChatMessages,
@@ -227,6 +228,7 @@ import {
   setMemberOrg,
   setMemberPageAccess,
   setMyGoalStatus,
+  setProjectStages,
   updateAssignment,
   updateHumanProject,
   updateMyAssignmentStatus,
@@ -4691,7 +4693,7 @@ export async function createTeamMeetingAction(input: TeamMeetingInput) {
 
 export async function updateTeamMeetingAction(
   id: string,
-  patch: { title?: string; notes?: string; meeting_date?: string; attendee_ids?: string[] },
+  patch: { title?: string; notes?: string; meeting_date?: string; attendee_ids?: string[]; decisions?: string[] },
 ) {
   const user = await getCurrentUser();
   if (!user) return { ok: false as const, error: "Not authenticated." };
@@ -4889,7 +4891,7 @@ export async function createAssignmentAction(input: AssignmentInput) {
   const ws = await workspaceIdForUser(user.id);
   if (!ws) return { ok: false as const, error: "No workspace." };
   try {
-    return await createAssignment(ws, input);
+    return await createAssignment(ws, { ...input, actor_name: input.actor_name || displayName(user) });
   } catch (e) {
     return { ok: false as const, error: e instanceof Error ? e.message : "Couldn't create the handoff." };
   }
@@ -4897,16 +4899,57 @@ export async function createAssignmentAction(input: AssignmentInput) {
 
 export async function updateAssignmentAction(
   id: string,
-  patch: { status?: AssignmentStatus; title?: string; handoff_note?: string; deadline?: string | null },
+  patch: {
+    status?: AssignmentStatus;
+    title?: string;
+    handoff_note?: string;
+    deadline?: string | null;
+    stage?: string;
+    notes?: string;
+    remind_at?: string | null;
+  },
 ) {
   const user = await getCurrentUser();
   if (!user) return { ok: false as const, error: "Not authenticated." };
   const ws = await workspaceIdForUser(user.id);
   if (!ws) return { ok: false as const, error: "No workspace." };
   try {
-    return await updateAssignment(ws, id, patch);
+    return await updateAssignment(ws, id, patch, displayName(user));
   } catch (e) {
     return { ok: false as const, error: e instanceof Error ? e.message : "Couldn't update the handoff." };
+  }
+}
+
+/** The history timeline for one team task (Operating Board drawer). */
+export async function listAssignmentEventsAction(assignmentId: string) {
+  const user = await getCurrentUser();
+  if (!user) return [];
+  const ws = await workspaceIdForUser(user.id);
+  if (!ws) return [];
+  try {
+    return await listAssignmentEvents(ws, assignmentId);
+  } catch {
+    return [];
+  }
+}
+
+/** Set a project's custom Operating Board workflow columns (owner/manager). */
+export async function setProjectStagesAction(
+  projectId: string,
+  stages: { key: string; label: string }[],
+) {
+  const user = await getCurrentUser();
+  if (!user) return { ok: false as const, error: "Not authenticated." };
+  const ws = await workspaceIdForUser(user.id);
+  if (!ws) return { ok: false as const, error: "No workspace." };
+  const role = await getWorkspaceRole(ws, user.id);
+  if (role !== "owner" && role !== "manager") {
+    return { ok: false as const, error: "Only owners and managers can edit workflow columns." };
+  }
+  try {
+    return await setProjectStages(ws, projectId, stages);
+  } catch (e) {
+    return { ok: false as const, error: e instanceof Error ? e.message : "Couldn't update the columns." };
   }
 }
 
